@@ -121,6 +121,7 @@ struct OpenOptions {
   int target_hidden = 0;
   std::size_t peer_host_need_bytes = 0;
   bool allow_vram_cache = false;
+  bool bf16_residual = false;
 };
 
 inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
@@ -273,6 +274,8 @@ struct Picture {
   int h = 0, w = 0;
   std::vector<std::uint8_t> vision_keep;
   int label_index = 0;
+  // Optional RGB float32 NHWC [h, w, 3] in [0,1]. Takes precedence over rgb.
+  const float* rgb_f32 = nullptr;
 };
 
 struct Video {
@@ -393,6 +396,7 @@ linear::Coded rms_norm_quantize_int8(const float* h, const __nv_bfloat16* weight
 void rms_norm_f32_to_bf16(const float* h, const __nv_bfloat16* weight, int rows, int hidden, float eps,
                           __nv_bfloat16* out, cudaStream_t stream);
 void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaStream_t stream);
+void round_bf16_inplace(float* h, std::size_t count, cudaStream_t stream);
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream);
 void unpack_w4_to_i8(const std::uint8_t* codes, const std::uint16_t* params, int rows, int cols, std::int8_t* out,
                      cudaStream_t stream);

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -90,6 +92,99 @@ class InstallScriptCudaDetectionTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, expected_rc, proc.stderr)
                 self.assertEqual(proc.stdout.strip(), expected_ver)
+
+
+class InstallScriptIntegrityTests(unittest.TestCase):
+    def check_installer(self, powershell: str | None = None) -> None:
+        asset = "tela-windows-x86_64-cu128.zip" if powershell else "tela-linux-x86_64-cu128.tar.gz"
+        digest = hashlib.sha256(b"offline archive fixture").hexdigest()
+        entry = f"{digest}  {asset}\n"
+        cases = {
+            "valid": (entry, True),
+            "binary": (f"{digest.upper()} *{asset}\n", True),
+            "multiple-assets": (entry + f"{'0' * 64}  other-asset\n", True),
+            "missing": (f"{digest}  other-asset\n", False),
+            "suffix": (f"{digest}  prefix-{asset}\n", False),
+            "duplicate": (entry + entry, False),
+            "malformed": (f"not-a-sha256  {asset}\n", False),
+            "mismatch": (f"{'0' * 64}  {asset}\n", False),
+            "unavailable": ("", False),
+        }
+        with tempfile.TemporaryDirectory(prefix="tela-installer-") as tmp:
+            root = Path(tmp)
+            (root / "archive").write_bytes(b"offline archive fixture")
+            install = root / "installed"
+            (install / "bin").mkdir(parents=True)
+            old = install / "bin" / ("tela.exe" if powershell else "tela")
+            env = dict(os.environ, TELA_VERSION="vtest", TELA_CUDA="cu128")
+
+            def native_path(path: Path) -> str:
+                if powershell and os.name != "nt" and shutil.which("cygpath"):
+                    return subprocess.check_output(["cygpath", "-w", str(path)], text=True).strip()
+                return str(path)
+
+            env.update(TELA_INSTALL_DIR=native_path(install), FIXTURE_ROOT=native_path(root))
+            for name, (manifest, accepted) in cases.items():
+                with self.subTest(installer="ps1" if powershell else "sh", case=name):
+                    old.write_bytes(b"existing installation")
+                    (root / "SHA256SUMS.txt").write_text(manifest, encoding="ascii")
+                    env["FIXTURE_UNAVAILABLE"] = "1" if name == "unavailable" else "0"
+                    if powershell:
+                        env["PROCESSOR_ARCHITECTURE"] = "AMD64"
+                        env["PROCESSOR_ARCHITEW6432"] = "AMD64"
+                        script = r'''
+function Invoke-WebRequest {
+    param($Uri, $OutFile, [switch]$UseBasicParsing)
+    if ($Uri.EndsWith('/SHA256SUMS.txt')) {
+        if ($env:FIXTURE_UNAVAILABLE -eq '1') { throw 'offline: manifest unavailable' }
+        Copy-Item (Join-Path $env:FIXTURE_ROOT 'SHA256SUMS.txt') $OutFile
+    } else { Copy-Item (Join-Path $env:FIXTURE_ROOT 'archive') $OutFile }
+}
+function Expand-Archive { throw 'TEST_EXTRACTION_REACHED' }
+& $env:FIXTURE_INSTALLER
+'''
+                        env["FIXTURE_INSTALLER"] = native_path(INSTALL_PS1)
+                        cmd = [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
+                    else:
+                        script = r'''
+uname() { case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac; }
+curl() {
+    url= out=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -o) out="$2"; shift 2 ;;
+            https://*) url="$1"; shift ;;
+            *) shift ;;
+        esac
+    done
+    case "$url" in
+        */SHA256SUMS.txt)
+            [ "$FIXTURE_UNAVAILABLE" = 0 ] || return 22
+            cp "$FIXTURE_ROOT/SHA256SUMS.txt" "$out" ;;
+        *) cp "$FIXTURE_ROOT/archive" "$out" ;;
+    esac
+}
+tar() { echo TEST_EXTRACTION_REACHED; exit 19; }
+installer=$1
+shift
+. "$installer"
+'''
+                        cmd = ["/bin/sh", "-c", script, "installer-test", str(INSTALL_SH)]
+                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace", timeout=30)
+                    output = proc.stdout + proc.stderr
+                    self.assertEqual("TEST_EXTRACTION_REACHED" in output, accepted, output)
+                    self.assertNotEqual(proc.returncode, 0, output)
+                    if not accepted:
+                        self.assertTrue(old.exists(), output)
+                        self.assertEqual(old.read_bytes(), b"existing installation", output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX installer runs on Unix")
+    def test_install_sh_checks_integrity_before_extraction(self) -> None:
+        self.check_installer()
+
+    @unittest.skipUnless(shutil.which("powershell") or shutil.which("pwsh"), "PowerShell unavailable")
+    def test_install_ps1_checks_integrity_before_extraction(self) -> None:
+        self.check_installer(shutil.which("powershell") or shutil.which("pwsh"))
 
 
 if __name__ == "__main__":

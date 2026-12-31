@@ -308,6 +308,17 @@ __global__ void add_residual_bf16_kernel(float* h, const __nv_bfloat16* delta, s
   hp[i] = a;
 }
 
+__global__ void round_bf16_inplace_kernel(float* h, std::size_t vecs) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= vecs) return;
+  float4 a = reinterpret_cast<float4*>(h)[i];
+  a.x = __bfloat162float(__float2bfloat16_rn(a.x));
+  a.y = __bfloat162float(__float2bfloat16_rn(a.y));
+  a.z = __bfloat162float(__float2bfloat16_rn(a.z));
+  a.w = __bfloat162float(__float2bfloat16_rn(a.w));
+  reinterpret_cast<float4*>(h)[i] = a;
+}
+
 __global__ void to_bf16_kernel(const float* h, __nv_bfloat16* out, std::size_t vecs) {
   const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
   if (i >= vecs) return;
@@ -445,6 +456,24 @@ __device__ float sample_rgb(const std::uint8_t* rgb, int sh, int sw, int dh, int
   return (top + (bot - top) * wy) * (1.0f / 255.0f);
 }
 
+__device__ float sample_rgb_f32(const float* rgb, int sh, int sw, int dh, int dw, int y, int x, int c) {
+  if (sh == dh && sw == dw) return rgb[(std::size_t(y) * sw + x) * 3 + c];
+  float sy = (float(y) + 0.5f) * float(sh) / float(dh) - 0.5f;
+  float sx = (float(x) + 0.5f) * float(sw) / float(dw) - 0.5f;
+  sy = fminf(fmaxf(sy, 0.0f), float(sh - 1));
+  sx = fminf(fmaxf(sx, 0.0f), float(sw - 1));
+  const int y0 = int(floorf(sy)), y1 = min(y0 + 1, sh - 1);
+  const int x0 = int(floorf(sx)), x1 = min(x0 + 1, sw - 1);
+  const float wy = sy - float(y0), wx = sx - float(x0);
+  const float v00 = rgb[(std::size_t(y0) * sw + x0) * 3 + c];
+  const float v01 = rgb[(std::size_t(y0) * sw + x1) * 3 + c];
+  const float v10 = rgb[(std::size_t(y1) * sw + x0) * 3 + c];
+  const float v11 = rgb[(std::size_t(y1) * sw + x1) * 3 + c];
+  const float top = v00 + (v01 - v00) * wx;
+  const float bot = v10 + (v11 - v10) * wx;
+  return top + (bot - top) * wy;
+}
+
 __global__ void patchify_span_kernel(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1,
                                      int grid_h, int grid_w, int patch_size, int temporal_patch, int spatial_merge,
                                      float* out) {
@@ -473,6 +502,33 @@ __global__ void patchify_span_kernel(const std::uint8_t* rgb0, int h0, int w0, c
   }
 }
 
+__global__ void patchify_span_f32_kernel(const float* rgb0, int h0, int w0, const float* rgb1, int h1, int w1,
+                                         int grid_h, int grid_w, int patch_size, int temporal_patch,
+                                         int spatial_merge, float* out) {
+  const int r = blockIdx.x;
+  int py = 0, px = 0;
+  patch_yx(r, grid_w, spatial_merge, py, px);
+  const int y0 = py * patch_size;
+  const int x0 = px * patch_size;
+  const int dh = grid_h * patch_size;
+  const int dw = grid_w * patch_size;
+  const int p2 = patch_size * patch_size;
+  const int tp2 = temporal_patch * p2;
+  const int patch_cols = 3 * tp2;
+  float* row = out + std::size_t(r) * patch_cols;
+  for (int k = threadIdx.x; k < patch_cols; k += k_block_threads) {
+    const int c = k / tp2;
+    const int rem = k % tp2;
+    const int t = rem / p2;
+    const int in_p = rem % p2;
+    const int dy = in_p / patch_size;
+    const int dx = in_p % patch_size;
+    const float v = (t == 0) ? sample_rgb_f32(rgb0, h0, w0, dh, dw, y0 + dy, x0 + dx, c)
+                             : sample_rgb_f32(rgb1, h1, w1, dh, dw, y0 + dy, x0 + dx, c);
+    row[k] = (v - 0.5f) * 2.0f;
+  }
+}
+
 __global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, int span_count, int vision_half_dim,
                                   int spatial_merge, float2* rope) {
   const int r = blockIdx.x;
@@ -488,6 +544,23 @@ __global__ void build_rope_kernel(const std::int32_t* segs, const int2* grids, i
   rope[std::size_t(r) * vision_half_dim + j] = make_float2(float(cos(angle)), float(sin(angle)));
 }
 
+__device__ float linspace_pos_grid(int idx, int n, int pos_grid) {
+  if (n <= 1) return 0.0f;
+  const float end = float(pos_grid - 1);
+  const float step = end / float(n - 1);
+  const int halfway = n / 2;
+  if (idx < halfway) return __fmaf_rn(step, float(idx), 0.0f);
+  return __fmaf_rn(-step, float(n - 1 - idx), end);
+}
+
+__device__ __forceinline__ __nv_bfloat16 bf16_mul_val(__nv_bfloat16 a, __nv_bfloat16 b) {
+  return __float2bfloat16(__bfloat162float(a) * __bfloat162float(b));
+}
+
+__device__ __forceinline__ __nv_bfloat16 bf16_add_val(__nv_bfloat16 a, __nv_bfloat16 b) {
+  return __float2bfloat16(__bfloat162float(a) + __bfloat162float(b));
+}
+
 __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16* pos_table, const std::int32_t* segs,
                                      const int2* grids, int span_count, int vision_hidden, int pos_grid,
                                      int spatial_merge, float* x) {
@@ -497,34 +570,31 @@ __global__ void add_pos_embed_kernel(const float* patch_out, const __nv_bfloat16
   int py = 0, px = 0;
   patch_yx(r - segs[s], grid_w, spatial_merge, py, px);
 
-  const double fy =
-      (grid_h <= 1 || py == grid_h - 1) ? double(pos_grid - 1) : double(py) * double(pos_grid - 1) / double(grid_h - 1);
-  const double fx =
-      (grid_w <= 1 || px == grid_w - 1) ? double(pos_grid - 1) : double(px) * double(pos_grid - 1) / double(grid_w - 1);
-  const int h0 = min(int(floor(fy)), pos_grid - 1), h1 = min(h0 + 1, pos_grid - 1);
-  const int w0 = min(int(floor(fx)), pos_grid - 1), w1 = min(w0 + 1, pos_grid - 1);
-  const double dh = fy - double(h0), dw = fx - double(w0);
-  const float wt00 = float((1.0 - dh) * (1.0 - dw));
-  const float wt01 = float((1.0 - dh) * dw);
-  const float wt10 = float(dh * (1.0 - dw));
-  const float wt11 = float(dh * dw);
+  const float fy = linspace_pos_grid(py, grid_h, pos_grid);
+  const float fx = linspace_pos_grid(px, grid_w, pos_grid);
+  const int h0 = int(fy), w0 = int(fx);
+  const int h1 = min(h0 + 1, pos_grid - 1), w1 = min(w0 + 1, pos_grid - 1);
+  const float dh = fy - float(h0), dw = fx - float(w0);
+  const __nv_bfloat16 wt00 = __float2bfloat16(__fmul_rn(__fsub_rn(1.0f, dh), __fsub_rn(1.0f, dw)));
+  const __nv_bfloat16 wt01 = __float2bfloat16(__fmul_rn(__fsub_rn(1.0f, dh), dw));
+  const __nv_bfloat16 wt10 = __float2bfloat16(__fmul_rn(dh, __fsub_rn(1.0f, dw)));
+  const __nv_bfloat16 wt11 = __float2bfloat16(__fmul_rn(dh, dw));
 
-  const auto* p00 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w0) * vision_hidden);
-  const auto* p01 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h0 * pos_grid + w1) * vision_hidden);
-  const auto* p10 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w0) * vision_hidden);
-  const auto* p11 = reinterpret_cast<const __nv_bfloat162*>(pos_table + std::size_t(h1 * pos_grid + w1) * vision_hidden);
-  const auto* src = reinterpret_cast<const float2*>(patch_out + std::size_t(r) * vision_hidden);
-  auto* dst = reinterpret_cast<float2*>(x + std::size_t(r) * vision_hidden);
-
-  for (int c = threadIdx.x; c < vision_hidden / 2; c += k_block_threads) {
-    const float2 a = src[c];
-    const float2 c00 = __bfloat1622float2(p00[c]);
-    const float2 c01 = __bfloat1622float2(p01[c]);
-    const float2 c10 = __bfloat1622float2(p10[c]);
-    const float2 c11 = __bfloat1622float2(p11[c]);
-    const float px0 = wt00 * c00.x + wt01 * c01.x + wt10 * c10.x + wt11 * c11.x;
-    const float px1 = wt00 * c00.y + wt01 * c01.y + wt10 * c10.y + wt11 * c11.y;
-    dst[c] = make_float2(a.x + px0, a.y + px1);
+  const __nv_bfloat16* p00 = pos_table + std::size_t(h0 * pos_grid + w0) * vision_hidden;
+  const __nv_bfloat16* p01 = pos_table + std::size_t(h0 * pos_grid + w1) * vision_hidden;
+  const __nv_bfloat16* p10 = pos_table + std::size_t(h1 * pos_grid + w0) * vision_hidden;
+  const __nv_bfloat16* p11 = pos_table + std::size_t(h1 * pos_grid + w1) * vision_hidden;
+  const float* src = patch_out + std::size_t(r) * vision_hidden;
+  float* dst = x + std::size_t(r) * vision_hidden;
+  for (int c = threadIdx.x; c < vision_hidden; c += k_block_threads) {
+    const __nv_bfloat16 e0 = bf16_mul_val(p00[c], wt00);
+    const __nv_bfloat16 e1 = bf16_mul_val(p01[c], wt01);
+    const __nv_bfloat16 e2 = bf16_mul_val(p10[c], wt10);
+    const __nv_bfloat16 e3 = bf16_mul_val(p11[c], wt11);
+    __nv_bfloat16 sum = bf16_add_val(e0, e1);
+    sum = bf16_add_val(sum, e2);
+    sum = bf16_add_val(sum, e3);
+    dst[c] = src[c] + __bfloat162float(sum);
   }
 }
 
@@ -642,6 +712,13 @@ void add_residual(float* h, const __nv_bfloat16* delta, std::size_t count, cudaS
   CUDA_CHECK(cudaGetLastError());
 }
 
+void round_bf16_inplace(float* h, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  const std::size_t vecs = count / 4;
+  round_bf16_inplace_kernel<<<blocks_for(vecs, k_block_threads), k_block_threads, 0, stream>>>(h, vecs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void to_bf16(const float* h, __nv_bfloat16* out, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
   const std::size_t vecs = count / 4;
@@ -678,6 +755,16 @@ void reduce_prompt_attn(const __nv_bfloat16* clip_qkv, const __nv_bfloat16* pref
 }
 
 namespace vision_ops {
+
+void patchify_span_f32(const float* rgb0, int h0, int w0, const float* rgb1, int h1, int w1, int grid_h,
+                       int grid_w, int patch_size, int temporal_patch, int spatial_merge, float* out,
+                       cudaStream_t stream) {
+  const int patches = grid_h * grid_w;
+  if (patches == 0) return;
+  patchify_span_f32_kernel<<<patches, k_block_threads, 0, stream>>>(
+      rgb0, h0, w0, rgb1, h1, w1, grid_h, grid_w, patch_size, temporal_patch, spatial_merge, out);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void patchify_span(const std::uint8_t* rgb0, int h0, int w0, const std::uint8_t* rgb1, int h1, int w1, int grid_h,
                    int grid_w, int patch_size, int temporal_patch, int spatial_merge, float* out, cudaStream_t stream) {

@@ -58,6 +58,7 @@ struct Encoder {
   std::size_t vram_budget = 0;
   std::size_t peer_host_need_bytes = 0;
   bool allow_vram_cache = false;
+  bool bf16_residual = false;
   std::array<int, 2> saliency_layers = {24, 40};
   std::optional<PlatoKey> plato_key;
   Arena arena;
@@ -79,6 +80,7 @@ struct Encoder {
         vram_budget(opts.vram_budget_bytes),
         peer_host_need_bytes(opts.peer_host_need_bytes),
         allow_vram_cache(opts.allow_vram_cache),
+        bf16_residual(opts.bf16_residual),
         saliency_layers(opts.saliency_layers) {
     if (opts.precision == WeightPrecision::w4a8) {
       std::error_code ec;
@@ -158,9 +160,15 @@ constexpr std::size_t k_tight_vram_bytes = std::size_t(12) << 30;
 
 std::size_t row_bytes_of(const Config& cfg) noexcept { return std::size_t(cfg.hidden) * sizeof(__nv_bfloat16); }
 
-std::size_t rgb_bytes(const Picture& p) { return std::size_t(p.h) * p.w * 3; }
+std::size_t rgb_bytes(const Picture& p) {
+  return std::size_t(p.h) * p.w * 3 * (p.rgb_f32 ? sizeof(float) : sizeof(std::uint8_t));
+}
 
-bool same_picture(const Picture& a, const Picture& b) { return a.rgb == b.rgb && a.h == b.h && a.w == b.w; }
+bool picture_is_f32(const Picture& p) noexcept { return p.rgb_f32 != nullptr; }
+
+bool same_picture(const Picture& a, const Picture& b) {
+  return a.rgb == b.rgb && a.rgb_f32 == b.rgb_f32 && a.h == b.h && a.w == b.w;
+}
 
 std::size_t max_rgb_stage(std::span<const Span> spans) {
   std::size_t peak = 0;
@@ -443,7 +451,8 @@ void run_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, con
 template <class LayerT>
 void forward_lm_layer_int8(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, const Rows& r, float* h,
                            __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows,
-                           bool is_single_kv_slot, const detail::ActObserver* obs = nullptr) {
+                           bool is_single_kv_slot, bool bf16_residual = false,
+                           const detail::ActObserver* obs = nullptr) {
   const bool observe = (obs != nullptr && obs->observe != nullptr);
   run_lm_layer(
       c, index, cfg, w, r, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
@@ -469,8 +478,11 @@ void forward_lm_layer_int8(nn::Ctx& c, int index, const Config& cfg, const Layer
       [&](const linear::Weight& iw, const __nv_bfloat16* x, int begin, int n, int cols, bool) {
         nn::Linear proj{.w = iw, .format = linear::Format::int8, .chunk_rows = 0};
         auto delta = proj(c, nn::Tensor<const __nv_bfloat16>{x, n, cols});
-        if (!c.is_measuring())
+        if (!c.is_measuring()) {
           add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+          if (bf16_residual)
+            round_bf16_inplace(h + std::size_t(begin) * cfg.hidden, std::size_t(n) * cfg.hidden, c.stream);
+        }
       },
       obs);
 }
@@ -1121,7 +1133,11 @@ std::uint64_t sheet_pixel_digest(std::span<const Picture> sheets) {
   for (const Picture& pic : sheets) {
     const int dims[2] = {pic.h, pic.w};
     mix_bytes(dims, sizeof(dims));
-    if (pic.rgb && pic.h > 0 && pic.w > 0) mix_bytes(pic.rgb, std::size_t(pic.h) * pic.w * 3);
+    if (pic.rgb_f32 && pic.h > 0 && pic.w > 0) {
+      mix_bytes(pic.rgb_f32, std::size_t(pic.h) * pic.w * 3 * sizeof(float));
+    } else if (pic.rgb && pic.h > 0 && pic.w > 0) {
+      mix_bytes(pic.rgb, std::size_t(pic.h) * pic.w * 3);
+    }
   }
   return h;
 }
@@ -1176,10 +1192,10 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
                        plan.mlp_chunk_rows, plan.is_single_kv_slot);
     } else if (prec == WeightPrecision::int4) {
       forward_lm_layer_int8(ctx, layer, cfg, layer_w4_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
-                            plan.mlp_chunk_rows, plan.is_single_kv_slot, obs);
+                            plan.mlp_chunk_rows, plan.is_single_kv_slot, e.bf16_residual, obs);
     } else {
       forward_lm_layer_int8(ctx, layer, cfg, layer_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
-                            plan.mlp_chunk_rows, plan.is_single_kv_slot, obs);
+                            plan.mlp_chunk_rows, plan.is_single_kv_slot, e.bf16_residual, obs);
     }
     if (layer < cfg.deepstack_count && !s.vision.empty()) {
       __nv_bfloat16* ds_ptr = vout.deepstack[std::size_t(layer)];
@@ -1441,17 +1457,31 @@ void patchify(std::span<const Span> spans, const Config& cfg, void* rgb_scratch,
   const int pcols = cfg.patch_cols();
   int offset = 0;
   for (const Span& s : spans) {
-    const std::size_t bytes0 = rgb_bytes(s.first);
-    CUDA_CHECK(cudaMemcpyAsync(stage, s.first.rgb, bytes0, cudaMemcpyHostToDevice, stream));
-    const std::uint8_t* rgb1 = stage;
-    if (!same_picture(s.first, s.second)) {
-      std::uint8_t* stage1 = stage + round_up(bytes0, k_align);
-      CUDA_CHECK(cudaMemcpyAsync(stage1, s.second.rgb, rgb_bytes(s.second), cudaMemcpyHostToDevice, stream));
-      rgb1 = stage1;
+    if (picture_is_f32(s.first) != picture_is_f32(s.second)) {
+      throw std::invalid_argument("text encoder: mismatched picture pixel storage types");
     }
-    vision_ops::patchify_span(stage, s.first.h, s.first.w, rgb1, s.second.h, s.second.w, s.grid.h, s.grid.w,
-                              cfg.patch_size, cfg.temporal_patch, cfg.spatial_merge,
-                              out + std::size_t(offset) * pcols, stream);
+    const std::size_t bytes0 = rgb_bytes(s.first);
+    const void* src0 = s.first.rgb_f32 ? static_cast<const void*>(s.first.rgb_f32)
+                                       : static_cast<const void*>(s.first.rgb);
+    CUDA_CHECK(cudaMemcpyAsync(stage, src0, bytes0, cudaMemcpyHostToDevice, stream));
+    std::uint8_t* stage1 = stage;
+    if (!same_picture(s.first, s.second)) {
+      stage1 = stage + round_up(bytes0, k_align);
+      const void* src1 = s.second.rgb_f32 ? static_cast<const void*>(s.second.rgb_f32)
+                                          : static_cast<const void*>(s.second.rgb);
+      CUDA_CHECK(cudaMemcpyAsync(stage1, src1, rgb_bytes(s.second), cudaMemcpyHostToDevice, stream));
+    }
+    if (picture_is_f32(s.first)) {
+      const auto* rgb0 = reinterpret_cast<const float*>(stage);
+      const auto* rgb1 = reinterpret_cast<const float*>(stage1);
+      vision_ops::patchify_span_f32(rgb0, s.first.h, s.first.w, rgb1, s.second.h, s.second.w, s.grid.h,
+                                    s.grid.w, cfg.patch_size, cfg.temporal_patch, cfg.spatial_merge,
+                                    out + std::size_t(offset) * pcols, stream);
+    } else {
+      vision_ops::patchify_span(stage, s.first.h, s.first.w, stage1, s.second.h, s.second.w, s.grid.h,
+                                s.grid.w, cfg.patch_size, cfg.temporal_patch, cfg.spatial_merge,
+                                out + std::size_t(offset) * pcols, stream);
+    }
     offset += s.grid.h * s.grid.w;
   }
 }

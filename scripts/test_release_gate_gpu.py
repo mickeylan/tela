@@ -318,7 +318,21 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertTrue(doc["dry_run"] and doc["passed"])
         self.assertEqual(len(doc["cases"]), len(rg.CASE_SPECS))
 
-        a3_cmds = doc["cases"]["A3_h3_ugc_cara_quant_parity"]["commands"]
+        a3_id = "A3_h3_ugc_cara_quant_parity"
+        spec = next(s for s in rg.CASE_SPECS if s["id"] == a3_id)
+        a3 = doc["cases"][a3_id]
+        host_os = doc["metadata"]["os"]
+        if host_os in spec.get("supported_os", ("linux", "windows")):
+            self.assertEqual(a3["status"], "DRY_RUN")
+            a3_cmds = a3["commands"]
+        else:
+            self.assertEqual(a3["status"], "SKIPPED")
+            self.assertIn(f"unsupported on OS '{host_os}'", a3["reason"])
+            self.assertNotIn("commands", a3)
+            manifest = rg.load_and_resolve_manifest(mp_full)
+            a3_cmds = rg.build_case_commands(
+                spec, manifest, Path("tela"), self.tmp, guard_cmd="sfumato-guard gpu",
+            )["commands"]
         self.assertEqual(len(a3_cmds), 2)
         self.assertIn("dit=w4a8", a3_cmds[1])
         self.assertIn("--request", a3_cmds[1])
@@ -381,10 +395,11 @@ class ReleaseGateGpuTest(unittest.TestCase):
             valid_lu_keys = {"split", "denoise", "steps", "size", "sampler", "spark-warmup"}
             for idx, tok in enumerate(all_toks):
                 if tok == "--latent-upscaler" and idx + 1 < len(all_toks):
-                    parts = all_toks[idx + 1].split(":")
-                    head = parts[0]
-                    self.assertNotIn(head, ("", "split"), f"{cid}: --latent-upscaler missing checkpoint path")
-                    for mod in parts[1:]:
+                    checkpoint = str(manifest["h3_latent_upscaler"])
+                    prefix = checkpoint + ":"
+                    value = all_toks[idx + 1]
+                    self.assertTrue(value.startswith(prefix), f"{cid}: --latent-upscaler missing checkpoint path")
+                    for mod in value[len(prefix):].split(":"):
                         if "=" in mod:
                             k, _ = mod.split("=", 1)
                             self.assertIn(k, valid_lu_keys, f"{cid}: invalid --latent-upscaler modifier '{k}'")

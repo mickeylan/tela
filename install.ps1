@@ -80,6 +80,21 @@ param(
     New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
     Write-Host "Downloading $Asset ($Version)..."
     Invoke-WebRequest -Uri $Url -OutFile $Archive -UseBasicParsing
+    $Checksums = Join-Path $Tmp "SHA256SUMS.txt"
+    $ChecksumsUrl = $Url -replace '/[^/]+$', '/SHA256SUMS.txt'
+    Invoke-WebRequest -Uri $ChecksumsUrl -OutFile $Checksums -UseBasicParsing
+    $EntryPattern = '^\S+\s+\*?' + [regex]::Escape($Asset) + '$'
+    $Entries = @(Get-Content -LiteralPath $Checksums | Where-Object { $_ -cmatch $EntryPattern })
+    if ($Entries.Count -ne 1) {
+      throw "Expected exactly one SHA256SUMS.txt entry for $Asset."
+    }
+    $ExpectedHash = ($Entries[0] -split '\s+', 2)[0]
+    if ($ExpectedHash -cnotmatch '^[0-9a-fA-F]{64}$') {
+      throw "Invalid SHA256SUMS.txt entry for $Asset."
+    }
+    if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ine $ExpectedHash) {
+      throw "SHA256 mismatch for $Asset."
+    }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Remove-Item -Force $TelaExe -ErrorAction SilentlyContinue
     Expand-Archive -Path $Archive -DestinationPath $InstallDir -Force

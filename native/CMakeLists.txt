@@ -739,6 +739,51 @@ target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
 
+add_library(tela_krea2 STATIC
+  src/models/krea2/checkpoint.cpp
+  src/models/krea2/stored_schema.cpp
+  src/models/krea2/math.cpp
+  src/models/krea2/dit.cpp
+  src/models/krea2/text.cpp
+  src/models/krea2/vae.cpp
+  src/models/krea2/options.cpp
+  src/models/krea2/pipeline.cpp
+  src/models/krea2/kernels/krea2_kernels.cu
+  src/models/krea2/kernels/vae_kernels.cu
+)
+target_link_libraries(tela_krea2 PUBLIC tela_common)
+target_include_directories(tela_krea2 SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_krea2)
+
+add_library(tela_moss_image STATIC
+  src/models/moss_image/checkpoint.cpp
+  src/models/moss_image/math.cpp
+  src/models/moss_image/dit.cpp
+  src/models/moss_image/text.cpp
+  src/models/moss_image/options.cpp
+  src/models/moss_image/pipeline.cpp
+  src/models/moss_image/kernels/moss_kernels.cu
+  src/models/moss_image/kernels/moss_attention.cu
+)
+target_link_libraries(tela_moss_image PUBLIC tela_common tela_ideogram4)
+target_include_directories(tela_moss_image SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_moss_image)
+
+add_library(tela_qwen_image21 STATIC
+  src/models/qwen_image21/checkpoint.cpp
+  src/models/qwen_image21/dit.cpp
+  src/models/qwen_image21/math.cpp
+  src/models/qwen_image21/vae.cpp
+  src/models/qwen_image21/options.cpp
+  src/models/qwen_image21/pipeline.cpp
+  src/models/qwen_image21/kernels/qwen_image21_attention.cu
+  src/models/qwen_image21/kernels/qwen_image21_kernels.cu
+  src/models/qwen_image21/kernels/qwen_image21_vae_kernels.cu
+)
+target_link_libraries(tela_qwen_image21 PUBLIC tela_common tela_qwen3vl)
+target_include_directories(tela_qwen_image21 SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_qwen_image21)
+
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_libs "")
 set(_tela_cg_dlls "")
@@ -830,7 +875,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_qwen35 tela_seedvr2 tela_relayvsr tela_ideogram4 tela_magi2 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_qwen35 tela_seedvr2 tela_relayvsr tela_ideogram4 tela_magi2 tela_krea2 tela_moss_image tela_qwen_image21 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -1201,6 +1246,11 @@ if(TELA_TESTS)
   tela_add_test(cpu release_matrix tests/cpu/engine/release_matrix.cpp tela_engine tela_ideogram4 tela_seedvr2 tela_relayvsr tela_qwen3vl)
   tela_add_test(cpu health_residency tests/cpu/serve/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/models/latent_upscaler_cpu.cpp tela_cli_support)
+  tela_add_test(cpu krea2_checkpoint tests/cpu/models/krea2_checkpoint.cpp tela_krea2)
+  tela_add_test(cpu krea2_math tests/cpu/models/krea2_math.cpp tela_krea2)
+  tela_add_test(cpu moss_checkpoint tests/cpu/models/moss_checkpoint.cpp tela_moss_image)
+  tela_add_test(cpu moss_math tests/cpu/models/moss_math.cpp tela_moss_image)
+  tela_add_test(cpu qwen_image21_math tests/cpu/models/qwen_image21_math.cpp tela_qwen_image21)
   tela_add_test(cpu ideogram4_cpu tests/cpu/models/ideogram4_cpu.cpp tela_ideogram4)
   tela_add_test(cpu stack_headroom tests/cpu/cli/stack_headroom.cpp tela_cli_support)
   tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae tela_magi2_spec)
@@ -1336,6 +1386,16 @@ if(TELA_TESTS)
   tela_add_test(l0 seedvr2_color_fix tests/l0/seedvr2_color_fix.cpp tela_seedvr2)
   tela_add_test(l0 seedvr2_vae tests/l0/seedvr2_vae.cpp tela_seedvr2)
   tela_add_test(l0 seedvr2_dit_and_graph tests/l0/seedvr2_dit_and_graph.cpp tela_seedvr2)
+  tela_add_test(l0 krea2_dit tests/l0/krea2_dit.cpp tela_krea2)
+  tela_add_test(l0 krea2_text tests/l0/krea2_text.cpp tela_krea2)
+  tela_add_test(l0 krea2_vae tests/l0/krea2_vae.cpp tela_krea2)
+  tela_add_test(l0 moss_dit tests/l0/moss_dit.cpp tela_moss_image)
+  tela_add_test(l0 moss_text tests/l0/moss_text.cpp tela_moss_image)
+  tela_add_test(l0 moss_vae tests/l0/moss_vae.cpp tela_moss_image)
+  tela_add_test(l0 qwen_image21_text tests/l0/qwen_image21_text.cpp tela_qwen_image21)
+  tela_add_test(l0 qwen_image21_edit tests/l0/qwen_image21_edit.cpp tela_qwen_image21)
+  tela_add_test(l0 qwen_image21_dit tests/l0/qwen_image21_dit.cpp tela_qwen_image21)
+  tela_add_test(l0 qwen_image21_vae tests/l0/qwen_image21_vae.cpp tela_qwen_image21)
   tela_add_test(l0 kernels_attn_window2d tests/l0/kernels_attn_window2d.cpp tela_kernels)
   tela_add_test(l0 relayvsr_ops tests/l0/relayvsr_ops.cpp tela_relayvsr)
   tela_add_test(l0 relayvsr_dit_and_flash_vae tests/l0/relayvsr_dit_and_flash_vae.cpp tela_relayvsr)

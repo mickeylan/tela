@@ -740,7 +740,7 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
     args.insert(args.end(), {"-q:v", std::to_string(qv)});
   } else {
     const int webp_q = compression >= 0 ? std::clamp(compression, 0, 100) : 95;
-    args.insert(args.end(), {"-c:v", "libwebp", "-quality", std::to_string(webp_q)});
+    args.insert(args.end(), {"-c:v", "libwebp", "-q:v", std::to_string(webp_q)});
   }
   if (!metadata_json.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_json)});
   args.push_back(u8);

@@ -88,6 +88,8 @@ fi
 ASSET="tela-linux-x86_64-${CUDA_VARIANT}.tar.gz"
 
 command -v tar >/dev/null 2>&1 || fail "tar is required"
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
+command -v awk >/dev/null 2>&1 || fail "awk is required"
 command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || fail "curl or wget is required"
 
 case "$VERSION" in
@@ -102,13 +104,25 @@ trap 'exit 130' HUP INT TERM
 
 archive="$tmp/$ASSET"
 printf 'Downloading %s (%s)...\n' "$ASSET" "$VERSION"
-if command -v curl >/dev/null 2>&1; then
-  curl_flags="-fsSL"
-  if [ -t 2 ]; then curl_flags="-fL#"; fi
-  curl "$curl_flags" --retry 3 --retry-delay 2 "$url" -o "$archive"
-else
-  wget -q -O "$archive" "$url"
-fi
+for file in "$ASSET" SHA256SUMS.txt; do
+  if command -v curl >/dev/null 2>&1; then
+    curl_flags="-fsSL"
+    if [ -t 2 ]; then curl_flags="-fL#"; fi
+    curl "$curl_flags" --retry 3 --retry-delay 2 "${url%/*}/$file" -o "$tmp/$file"
+  else
+    wget -q -O "$tmp/$file" "${url%/*}/$file"
+  fi
+done
+
+expected="$(awk -v asset="$ASSET" '
+  $2 == asset || $2 == "*" asset { count++; hash = $1; if (NF != 2) bad = 1 }
+  END {
+    if (count != 1 || bad || length(hash) != 64 || hash ~ /[^0-9a-fA-F]/) exit 1
+    print tolower(hash)
+  }
+' "$tmp/SHA256SUMS.txt")" || fail "invalid or missing SHA256SUMS.txt entry for $ASSET"
+actual="$(sha256sum "$archive")"
+[ "${actual%% *}" = "$expected" ] || fail "SHA256 mismatch for $ASSET"
 
 mkdir -p "$INSTALL_DIR"
 rm -f "$INSTALL_DIR/bin/tela"
