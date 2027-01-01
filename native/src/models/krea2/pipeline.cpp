@@ -1,8 +1,10 @@
 #include "models/krea2/pipeline.h"
 
+#include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/parse.h"
+#include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "models/krea2/checkpoint.h"
 #include "models/krea2/config.h"
@@ -35,26 +37,6 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
-
-template <typename T>
-class DevBuf {
- public:
-  explicit DevBuf(std::size_t count) : count_(count) {
-    if (count_ == 0) return;
-    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ptr_), count_ * sizeof(T)));
-  }
-  ~DevBuf() noexcept {
-    if (ptr_) (void)cudaFree(ptr_);
-  }
-  DevBuf(const DevBuf&) = delete;
-  DevBuf& operator=(const DevBuf&) = delete;
-
-  T* get() const noexcept { return ptr_; }
-
- private:
-  T* ptr_ = nullptr;
-  std::size_t count_ = 0;
-};
 
 std::string format_prompt(std::string_view prompt) {
   std::string out =
@@ -155,6 +137,8 @@ class Krea2Pipeline final : public engine::Pipeline {
 
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     if (!configured_) throw std::runtime_error("krea2: pipeline is not configured");
+    if (in.guide || in.guide_count != 0 || in.sheet || in.sheet_count != 0)
+      throw parse::ValidationError("krea2: reference images and guides are not supported", "ref");
     if (in.cfg_scale > 1.0f)
       throw parse::ValidationError("krea2: model is CFG-free (--cfg > 1 is not supported)", "cfg");
     if (in.prompt_neg && *in.prompt_neg)
@@ -175,7 +159,6 @@ class Krea2Pipeline final : public engine::Pipeline {
       dit_ = std::move(dit);
     }
 
-    // The DiT operates on 16-pixel latent patches. Round non-conforming requests up and center-crop the result.
     const int gen_w = ((width + k_spatial_multiple - 1) / k_spatial_multiple) * k_spatial_multiple;
     const int gen_h = ((height + k_spatial_multiple - 1) / k_spatial_multiple) * k_spatial_multiple;
     const int grid_w = gen_w / k_spatial_multiple;
@@ -212,9 +195,6 @@ class Krea2Pipeline final : public engine::Pipeline {
       text_rows = static_cast<int>(ids.size()) - cut;
       auto enc = std::make_unique<TextEncoder>(te_st_, stream);
       taps_host = enc->encode(ids, cut, stream);
-      CUDA_CHECK(cudaStreamSynchronize(stream));
-      enc->free_vram(stream);
-      enc.reset();
       if (taps_host.size() != std::size_t(text_rows) * k_text_layers * k_text_width) {
         throw std::runtime_error("krea2: text encoder returned an unexpected tensor shape");
       }
@@ -223,37 +203,47 @@ class Krea2Pipeline final : public engine::Pipeline {
     pm.encode_ms = res.encode_ms;
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 0, steps, 0, k_dit_layers, width, height, 1, pm);
 
-    DevBuf<__nv_bfloat16> taps_dev(taps_host.size());
-    if (!taps_host.empty()) {
-      CUDA_CHECK(cudaMemcpyAsync(taps_dev.get(), taps_host.data(), taps_host.size() * sizeof(__nv_bfloat16),
-                                 cudaMemcpyHostToDevice, stream));
-    }
-
     const std::vector<float> sigmas = exponential_sigmas(steps, opts_.shift);
     if (sigmas.size() != static_cast<std::size_t>(steps) + 1u) {
       throw std::runtime_error("krea2: invalid sigma schedule");
     }
 
-    DevBuf<float> noise_f(latent_elems);
-    DevBuf<__nv_bfloat16> latent_dev(latent_elems);
-    DevBuf<__nv_bfloat16> vel_dev(latent_elems);
-    kern::fill_normal_f32(noise_f.get(), latent_elems, in.seed, stream);
-    kern::f32_to_bf16(noise_f.get(), latent_dev.get(), latent_elems, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::size_t taps_bytes = taps_host.size() * sizeof(__nv_bfloat16);
+    const std::size_t latent_bytes = latent_elems * sizeof(__nv_bfloat16);
+    const Slot slots[] = {{taps_bytes, 0, 2}, {latent_elems * sizeof(float), 0, 1}, {latent_bytes, 2, 2}};
+    const Placement layout = arena::pack_slots(slots);
+    Arena latent_storage;
+    Arena sample_scratch;
+    latent_storage.resize(latent_bytes);
+    sample_scratch.resize(layout.peak);
+    auto* const taps_dev = reinterpret_cast<__nv_bfloat16*>(sample_scratch.at(layout.offsets[0]));
+    auto* const noise_f = reinterpret_cast<float*>(sample_scratch.at(layout.offsets[1]));
+    auto* const vel_dev = reinterpret_cast<__nv_bfloat16*>(sample_scratch.at(layout.offsets[2]));
+    auto* const latent_dev = reinterpret_cast<__nv_bfloat16*>(latent_storage.at(0));
+    const auto completed = gpu::Event::create();
+    {
+      PinnedUploader uploader{"krea2_pipeline"};
+      uploader.upload(taps_dev, taps_host.data(), taps_bytes, stream);
+      kern::fill_normal_f32(noise_f, latent_elems, in.seed, stream);
+      kern::f32_to_bf16(noise_f, latent_dev, latent_elems, stream);
+      completed.record(stream);
+      gpu::sync_stage(completed);
+    }
 
     emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, steps, 0, k_dit_layers, width, height, 1, pm);
     const auto t_sample0 = Clock::now();
     res.step_ms.reserve(static_cast<std::size_t>(steps));
     for (int i = 0; i < steps; ++i) {
       const auto t_step0 = Clock::now();
-      dit_->forward(taps_dev.get(), text_rows, latent_dev.get(), grid_h, grid_w,
-                    sigmas[static_cast<std::size_t>(i)], vel_dev.get(), stream);
+      dit_->forward(taps_dev, text_rows, latent_dev, grid_h, grid_w,
+                    sigmas[static_cast<std::size_t>(i)], vel_dev, stream);
       CUDA_CHECK(cudaGetLastError());
-      kern::euler_update_bf16(latent_dev.get(), vel_dev.get(),
+      kern::euler_update_bf16(latent_dev, vel_dev,
                               sigmas[static_cast<std::size_t>(i) + 1u] - sigmas[static_cast<std::size_t>(i)],
                               latent_elems, stream);
       CUDA_CHECK(cudaGetLastError());
-      CUDA_CHECK(cudaStreamSynchronize(stream));
+      completed.record(stream);
+      gpu::sync_stage(completed);
       const double step_ms = elapsed_ms(t_step0);
       res.step_ms.push_back(step_ms);
       pm.stage_ms = step_ms;
@@ -264,13 +254,12 @@ class Krea2Pipeline final : public engine::Pipeline {
 
     // Sampling is complete; release DiT activations and cached weights before the VAE decoder allocates.
     dit_.reset();
+    sample_scratch.release();
 
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, steps, steps, 0, k_dit_layers, width, height, 1, pm);
     const auto t_dec0 = Clock::now();
     VaeDecoder vae(vae_st_, stream);
-    std::vector<std::uint8_t> gen_rgb = vae.decode_packed(latent_dev.get(), grid_h, grid_w, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    vae.free_vram(stream);
+    std::vector<std::uint8_t> gen_rgb = vae.decode(latent_dev, grid_h, grid_w, stream);
     if (gen_rgb.size() != static_cast<std::size_t>(gen_w) * std::size_t(gen_h) * 3u) {
       throw std::runtime_error("krea2: VAE decoder returned an unexpected frame size");
     }
@@ -297,7 +286,7 @@ class Krea2Pipeline final : public engine::Pipeline {
   void free_vram(cudaStream_t stream) override {
     if (!configured_) return;
     gpu::DeviceGuard dg(device_);
-    if (stream) (void)cudaStreamSynchronize(stream);
+    gpu::drain_teardown(stream);
     dit_.reset();
   }
 

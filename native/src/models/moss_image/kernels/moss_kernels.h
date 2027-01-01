@@ -13,7 +13,6 @@ void add_tensors(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* 
 void residual_add(__nv_bfloat16* x, const __nv_bfloat16* branch, std::size_t count, cudaStream_t stream);
 void gated_residual_add(__nv_bfloat16* x, const __nv_bfloat16* branch, const __nv_bfloat16* gate, int rows, int dim,
                         cudaStream_t stream);
-void bias_add_bf16(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream);
 void silu_inplace_bf16(__nv_bfloat16* x, std::size_t count, cudaStream_t stream);
 void silu_mul_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
                    cudaStream_t stream);

@@ -863,7 +863,12 @@ void run_clips(const RenderCli& cli) {
         if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(
               "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
-        if (i + 1 < run_count) {
+        const auto alpha = engine::last_image_alpha(engine.handle);
+        if (!alpha.empty() && out.frame_count == 1 && ascii_lower(parse::utf8_from_path(dst.extension())) == ".png") {
+          engine::write_png(out.frames, out.width, out.height, dst, embed_json, alpha);
+          reserved->commit();
+          if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+        } else if (i + 1 < run_count) {
           auto owned = std::make_shared<OwnedOutput>(copy_output(out));
           const engine::VideoEncodeOptions encode = cli.spec.video_encode;
           const MetadataMode meta_mode = cli.metadata;

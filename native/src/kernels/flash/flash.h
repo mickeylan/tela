@@ -47,6 +47,9 @@ struct Args {
   const float* key_bias = nullptr;  // one ln(w) per key, prefix rows then segment; null for none
   int bias_row0 = 0, bias_row1 = 0;
   __nv_bfloat16* kv_out = nullptr;
+  int kv_out_rows = 0;               // rows per head in kv_out; 0 means `kv_rows`
+  int kv_out_row = 0;                // destination row offset in kv_out
+  long long kv_out_head_stride = 0;  // elements between kv_out heads; 0 means kv_out_rows * head_dim
   bool prepare_only = false;
 
   __nv_bfloat16* out = nullptr;
@@ -96,8 +99,10 @@ struct Args {
     bias_row1 = r1;
     return *this;
   }
-  Args& write_kv(__nv_bfloat16* dst) noexcept {
+  Args& write_kv(__nv_bfloat16* dst, int rows_per_head = 0, int row_offset = 0) noexcept {
     kv_out = dst;
+    kv_out_rows = rows_per_head;
+    kv_out_row = row_offset;
     return *this;
   }
 };

@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/parse.h"
+#include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
@@ -40,6 +41,38 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
+
+void store_image(engine::RenderResult& res, std::span<const float> rgba, int src_w, int src_h) {
+  const auto plane = std::size_t(src_w) * src_h;
+  const int x0 = (src_w - res.width) / 2;
+  const int y0 = (src_h - res.height) / 2;
+  const auto pixels = std::size_t(res.width) * res.height;
+  res.frames.resize(pixels * 3);
+  res.straight_alpha.resize(pixels);
+  const auto byte = [](float v) {
+    return static_cast<std::uint8_t>(std::clamp(std::lround(double(v) * 255.0), 0L, 255L));
+  };
+  for (int y = 0; y < res.height; ++y) {
+    for (int x = 0; x < res.width; ++x) {
+      const auto src = std::size_t(y + y0) * src_w + x + x0;
+      const auto dst = std::size_t(y) * res.width + x;
+      for (std::size_t c = 0; c < 3; ++c) res.frames[dst * 3 + c] = byte(rgba[c * plane + src]);
+      res.straight_alpha[dst] = byte(rgba[3 * plane + src]);
+    }
+  }
+}
+
+void denormalize_for_decode(DevBuffer& latent, std::size_t hw, PinnedUploader& uploader, cudaStream_t stream) {
+  std::vector<float> host(hw * k_latent_channels);
+  const auto bytes = host.size() * sizeof(float);
+  auto* data = latent.data<float>();
+  uploader.download(host.data(), data, bytes, stream);
+  for (std::size_t c = 0; c < std::size_t(k_latent_channels); ++c) {
+    auto* row = host.data() + c * hw;
+    for (std::size_t p = 0; p < hw; ++p) row[p] = row[p] * k_latent_std[c] + k_latent_mean[c];
+  }
+  uploader.upload(data, host.data(), bytes, stream);
+}
 
 struct EditRefImage {
   int w = 0;
@@ -222,8 +255,6 @@ class QwenImage21Pipeline final : public engine::Pipeline {
     if (!fs::is_regular_file(vae_path, ec) || ec)
       throw parse::ValidationError("qwen_image21: VAE file not found: " + parse::utf8_from_path(vae_path), "vae");
 
-    // Validate schemas only. Loading DiT + text encoder together would exceed
-    // the VRAM budget on 12 GB cards; each phase loads and frees its own weights.
     {
       Safetensors dit_st(ckpt_path);
       validate_dit(dit_st);
@@ -278,7 +309,6 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       throw parse::ValidationError("qwen_image21: width and height must be in [16, 4096]", "width");
     }
 
-    // DiT image tokens are 16-pixel latent cells (VAE scale 16).
     const int gen_w = ((width + k_spatial_multiple - 1) / k_spatial_multiple) * k_spatial_multiple;
     const int gen_h = ((height + k_spatial_multiple - 1) / k_spatial_multiple) * k_spatial_multiple;
     const int grid_w = gen_w / k_spatial_patch;
@@ -307,7 +337,6 @@ class QwenImage21Pipeline final : public engine::Pipeline {
     const auto t_enc0 = Clock::now();
     gpu::DeviceGuard dg(device_);
 
-    // 1) Encode prompt(s) with Qwen3-VL, then free its weights before loading DiT.
     const seppia::text::Tokenizer tok = tokenizer_io::load(tok_path_);
     const std::vector<std::int32_t> pos_ids = tok.encode(format_prompt(prompt), true);
     const int pos_cut = find_assistant_cut(pos_ids);
@@ -352,38 +381,32 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       };
       pos_ctx = encode_one(pos_ids, pos_cut);
       if (use_cfg) neg_ctx = encode_one(neg_ids, neg_cut);
-      check_cuda(cudaStreamSynchronize(stream), "text encode sync");
       text_encoder::release_scratch(*enc);
       text_encoder::release_vram(*enc);
       enc.reset();
-      check_cuda(cudaStreamSynchronize(stream), "text release sync");
     }
 
     // 2) Load DiT, prepare text/rope contexts, sample, then release DiT before VAE.
     DevBuffer vae_latent;
+    PinnedUploader uploader{"qwen_image21_render"};
     {
       Safetensors dit_st(ckpt_path_);
       auto dit = std::make_unique<Dit>();
       dit->load(dit_st, stream);
-      check_cuda(cudaStreamSynchronize(stream), "DiT load sync");
 
       DevBuffer pos_dev;
       DevBuffer neg_dev;
       pos_dev.allocate(pos_ctx.size() * sizeof(__nv_bfloat16), "positive context");
-      check_cuda(cudaMemcpyAsync(pos_dev.data<__nv_bfloat16>(), pos_ctx.data(),
-                                 pos_ctx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream),
-                 "positive context upload");
+      uploader.upload(pos_dev.raw(), pos_ctx.data(), pos_ctx.size() * sizeof(__nv_bfloat16), stream);
       if (use_cfg) {
         neg_dev.allocate(neg_ctx.size() * sizeof(__nv_bfloat16), "negative context");
-        check_cuda(cudaMemcpyAsync(neg_dev.data<__nv_bfloat16>(), neg_ctx.data(),
-                                   neg_ctx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream),
-                   "negative context upload");
+        uploader.upload(neg_dev.raw(), neg_ctx.data(), neg_ctx.size() * sizeof(__nv_bfloat16), stream);
       }
       PreparedContext pos_prep;
       PreparedContext neg_prep;
       dit->prepare(pos_dev.data<__nv_bfloat16>(), n_pos, grid_h, grid_w, pos_prep, stream);
       if (use_cfg) dit->prepare(neg_dev.data<__nv_bfloat16>(), n_neg, grid_h, grid_w, neg_prep, stream);
-      check_cuda(cudaStreamSynchronize(stream), "DiT prepare sync");
+      gpu::sync_setup(stream);
 
       res.encode_ms = elapsed_ms(t_enc0);
       pm.encode_ms = res.encode_ms;
@@ -402,6 +425,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       if (use_cfg) uncond_vel.allocate(latent_elems * sizeof(float), "qwen uncond velocity");
       kern::fill_normal_f32(latent_f32.data<float>(), latent_elems, in.seed, stream);
 
+      const auto completed = gpu::Event::create();
       const auto t_sample0 = Clock::now();
       res.step_ms.reserve(static_cast<std::size_t>(steps));
       for (int i = 0; i < steps; ++i) {
@@ -420,7 +444,8 @@ class QwenImage21Pipeline final : public engine::Pipeline {
                                  stream);
         }
         check_cuda(cudaGetLastError(), "qwen sample");
-        check_cuda(cudaStreamSynchronize(stream), "qwen sample sync");
+        completed.record(stream);
+        gpu::sync_stage(completed);
         const double step_ms = elapsed_ms(t_step0);
         res.step_ms.push_back(step_ms);
         pm.stage_ms = step_ms;
@@ -429,40 +454,18 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       res.sample_ms = elapsed_ms(t_sample0);
       pm.dit_ms = res.sample_ms;
 
-      // Copy normalized latent to host, apply VAE mean/std per channel, and
-      // upload the denormalized latent device buffer for the next phase.
-      std::vector<float> norm_host(latent_elems);
-      check_cuda(cudaMemcpyAsync(norm_host.data(), latent_f32.data<float>(), latent_elems * sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream),
-                 "latent download");
-      check_cuda(cudaStreamSynchronize(stream), "latent download sync");
-      const std::size_t hw = std::size_t(grid_h) * std::size_t(grid_w);
-      std::vector<float> denorm_host(latent_elems);
-      for (std::size_t c = 0; c < std::size_t(k_latent_channels); ++c) {
-        const float mean = k_latent_mean[c];
-        const float std = k_latent_std[c];
-        const float* src = norm_host.data() + c * hw;
-        float* dst = denorm_host.data() + c * hw;
-        for (std::size_t p = 0; p < hw; ++p) dst[p] = src[p] * std + mean;
-      }
-      vae_latent.allocate(latent_elems * sizeof(float), "vae latent");
-      check_cuda(cudaMemcpyAsync(vae_latent.data<float>(), denorm_host.data(), latent_elems * sizeof(float),
-                                 cudaMemcpyHostToDevice, stream),
-                 "vae latent upload");
-      check_cuda(cudaStreamSynchronize(stream), "vae latent upload sync");
+      denormalize_for_decode(latent_f32, std::size_t(grid_h) * grid_w, uploader, stream);
+      vae_latent = std::move(latent_f32);
 
       pos_prep.reset();
       neg_prep.reset();
       pos_dev.reset();
       neg_dev.reset();
-      latent_f32.reset();
       cond_vel.reset();
       uncond_vel.reset();
       dit.reset();
-      check_cuda(cudaStreamSynchronize(stream), "pre-vae sync");
     }
 
-    // 3) Decode with the BF16 Wan2.2-style VAE, then free it.
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, steps, steps, 0, k_dit_layers, width, height, 1, pm);
     const auto t_dec0 = Clock::now();
     std::vector<float> rgba;
@@ -470,9 +473,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       Safetensors vae_st(vae_path_);
       VaeDecoder vae;
       vae.load(vae_st, stream);
-      check_cuda(cudaStreamSynchronize(stream), "VAE load sync");
       vae.decode_rgba_f32(vae_latent.data<float>(), grid_h, grid_w, rgba, stream);
-      check_cuda(cudaStreamSynchronize(stream), "VAE decode sync");
     }
     const int out_w = grid_w * k_spatial_patch;
     const int out_h = grid_h * k_spatial_patch;
@@ -480,27 +481,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
     if (rgba.size() != out_pixels * 4u) {
       throw std::runtime_error("qwen_image21: VAE decoder returned an unexpected frame size");
     }
-    std::vector<std::uint8_t> gen_rgb(out_pixels * 3u);
-    for (std::size_t p = 0; p < out_pixels; ++p) {
-      for (int c = 0; c < 3; ++c) {
-        const double v = static_cast<double>(rgba[static_cast<std::size_t>(c) * out_pixels + p]) * 255.0;
-        const long q = std::lround(v);
-        gen_rgb[p * 3u + static_cast<std::size_t>(c)] =
-            static_cast<std::uint8_t>(std::clamp<long>(q, 0, 255));
-      }
-    }
-    if (out_w == width && out_h == height) {
-      res.frames = std::move(gen_rgb);
-    } else {
-      const int x0 = (out_w - width) / 2;
-      const int y0 = (out_h - height) / 2;
-      res.frames.resize(static_cast<std::size_t>(width) * std::size_t(height) * 3u);
-      for (int y = 0; y < height; ++y) {
-        const std::uint8_t* src = gen_rgb.data() + (static_cast<std::size_t>(y0 + y) * out_w + x0) * 3u;
-        std::uint8_t* dst = res.frames.data() + static_cast<std::size_t>(y) * width * 3u;
-        std::memcpy(dst, src, static_cast<std::size_t>(width) * 3u);
-      }
-    }
+    store_image(res, rgba, out_w, out_h);
     res.decode_ms = elapsed_ms(t_dec0);
     pm.decode_ms = res.decode_ms;
     pm.stage_ms = res.decode_ms;
@@ -512,7 +493,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
   void free_vram(cudaStream_t stream) override {
     if (!configured_) return;
     gpu::DeviceGuard dg(device_);
-    if (stream) (void)cudaStreamSynchronize(stream);
+    gpu::drain_teardown(stream);
   }
 
   void release_vram(cudaStream_t stream) noexcept override { (void)stream; }
@@ -555,15 +536,12 @@ class QwenImage21Pipeline final : public engine::Pipeline {
     const auto t_enc0 = Clock::now();
     gpu::DeviceGuard dg(device_);
 
-    // 1) Encode each resized reference through the VAE encoder, then normalize
-    // each channel in float32 exactly like the Comfy edit conditioning path.
     std::vector<RefLatent> ref_latents;
     ref_latents.reserve(resized.size());
     {
       Safetensors vae_st(vae_path_);
       VaeEncoder vae;
       vae.load(vae_st, stream);
-      check_cuda(cudaStreamSynchronize(stream), "VAE encoder load sync");
       for (const EditRefImage& ref : resized) {
         std::vector<float> mu;
         vae.encode_mu_f32(ref.rgb.data(), ref.h, ref.w, mu, stream);
@@ -586,11 +564,8 @@ class QwenImage21Pipeline final : public engine::Pipeline {
         }
         ref_latents.push_back(std::move(latent));
       }
-      check_cuda(cudaStreamSynchronize(stream), "VAE encoder sync");
     }
 
-    // 2) Tokenize/edit-plan both prompts and run the Qwen3-VL text encoder with
-    // the reference images as float-picture vision inputs, then free it.
     const seppia::text::Tokenizer tok = tokenizer_io::load(tok_path_);
     const EditTextPlan pos_plan = build_edit_text_plan(tok, prompt, resized);
     std::vector<__nv_bfloat16> pos_ctx;
@@ -641,32 +616,26 @@ class QwenImage21Pipeline final : public engine::Pipeline {
         neg_ctx = encode_plan(neg_plan);
         n_neg = neg_plan.context_rows;
       }
-      check_cuda(cudaStreamSynchronize(stream), "edit text encode sync");
       text_encoder::release_scratch(*enc);
       text_encoder::release_vram(*enc);
       enc.reset();
-      check_cuda(cudaStreamSynchronize(stream), "edit text release sync");
     }
 
     // 3) Load DiT, prepare edit contexts/segments, sample, then release DiT before VAE.
     DevBuffer vae_latent;
+    PinnedUploader uploader{"qwen_image21_render"};
     {
       Safetensors dit_st(ckpt_path_);
       auto dit = std::make_unique<Dit>();
       dit->load(dit_st, stream);
-      check_cuda(cudaStreamSynchronize(stream), "DiT load sync");
 
       DevBuffer pos_dev;
       DevBuffer neg_dev;
       pos_dev.allocate(pos_ctx.size() * sizeof(__nv_bfloat16), "positive context");
-      check_cuda(cudaMemcpyAsync(pos_dev.data<__nv_bfloat16>(), pos_ctx.data(),
-                                 pos_ctx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream),
-                 "positive context upload");
+      uploader.upload(pos_dev.raw(), pos_ctx.data(), pos_ctx.size() * sizeof(__nv_bfloat16), stream);
       if (use_cfg) {
         neg_dev.allocate(neg_ctx.size() * sizeof(__nv_bfloat16), "negative context");
-        check_cuda(cudaMemcpyAsync(neg_dev.data<__nv_bfloat16>(), neg_ctx.data(),
-                                   neg_ctx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream),
-                   "negative context upload");
+        uploader.upload(neg_dev.raw(), neg_ctx.data(), neg_ctx.size() * sizeof(__nv_bfloat16), stream);
       }
       PreparedContext pos_prep;
       PreparedContext neg_prep;
@@ -676,7 +645,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
         dit->prepare_edit(neg_dev.data<__nv_bfloat16>(), n_neg, ref_latents, neg_plan.slots, grid_h, grid_w,
                           neg_prep, stream);
       }
-      check_cuda(cudaStreamSynchronize(stream), "DiT edit prepare sync");
+      gpu::sync_setup(stream);
 
       res.encode_ms = elapsed_ms(t_enc0);
       pm.encode_ms = res.encode_ms;
@@ -695,6 +664,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       if (use_cfg) uncond_vel.allocate(latent_elems * sizeof(float), "qwen uncond velocity");
       kern::fill_normal_f32(latent_f32.data<float>(), latent_elems, in.seed, stream);
 
+      const auto completed = gpu::Event::create();
       const auto t_sample0 = Clock::now();
       res.step_ms.reserve(static_cast<std::size_t>(steps));
       for (int i = 0; i < steps; ++i) {
@@ -713,7 +683,8 @@ class QwenImage21Pipeline final : public engine::Pipeline {
                                  stream);
         }
         check_cuda(cudaGetLastError(), "qwen edit sample");
-        check_cuda(cudaStreamSynchronize(stream), "qwen edit sample sync");
+        completed.record(stream);
+        gpu::sync_stage(completed);
         const double step_ms = elapsed_ms(t_step0);
         res.step_ms.push_back(step_ms);
         pm.stage_ms = step_ms;
@@ -722,38 +693,18 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       res.sample_ms = elapsed_ms(t_sample0);
       pm.dit_ms = res.sample_ms;
 
-      std::vector<float> norm_host(latent_elems);
-      check_cuda(cudaMemcpyAsync(norm_host.data(), latent_f32.data<float>(), latent_elems * sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream),
-                 "edit latent download");
-      check_cuda(cudaStreamSynchronize(stream), "edit latent download sync");
-      const std::size_t hw = std::size_t(grid_h) * std::size_t(grid_w);
-      std::vector<float> denorm_host(latent_elems);
-      for (std::size_t c = 0; c < std::size_t(k_latent_channels); ++c) {
-        const float mean = k_latent_mean[c];
-        const float std = k_latent_std[c];
-        const float* src = norm_host.data() + c * hw;
-        float* dst = denorm_host.data() + c * hw;
-        for (std::size_t p = 0; p < hw; ++p) dst[p] = src[p] * std + mean;
-      }
-      vae_latent.allocate(latent_elems * sizeof(float), "vae latent");
-      check_cuda(cudaMemcpyAsync(vae_latent.data<float>(), denorm_host.data(), latent_elems * sizeof(float),
-                                 cudaMemcpyHostToDevice, stream),
-                 "edit vae latent upload");
-      check_cuda(cudaStreamSynchronize(stream), "edit vae latent upload sync");
+      denormalize_for_decode(latent_f32, std::size_t(grid_h) * grid_w, uploader, stream);
+      vae_latent = std::move(latent_f32);
 
       pos_prep.reset();
       neg_prep.reset();
       pos_dev.reset();
       neg_dev.reset();
-      latent_f32.reset();
       cond_vel.reset();
       uncond_vel.reset();
       dit.reset();
-      check_cuda(cudaStreamSynchronize(stream), "edit pre-vae sync");
     }
 
-    // 4) Decode the edited latent, then crop/convert to RGB.
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, steps, steps, 0, k_dit_layers, width, height, 1, pm);
     const auto t_dec0 = Clock::now();
     std::vector<float> rgba;
@@ -761,9 +712,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
       Safetensors vae_st(vae_path_);
       VaeDecoder vae;
       vae.load(vae_st, stream);
-      check_cuda(cudaStreamSynchronize(stream), "VAE load sync");
       vae.decode_rgba_f32(vae_latent.data<float>(), grid_h, grid_w, rgba, stream);
-      check_cuda(cudaStreamSynchronize(stream), "VAE decode sync");
     }
     const int out_w = grid_w * k_spatial_patch;
     const int out_h = grid_h * k_spatial_patch;
@@ -771,27 +720,7 @@ class QwenImage21Pipeline final : public engine::Pipeline {
     if (rgba.size() != out_pixels * 4u) {
       throw std::runtime_error("qwen_image21: VAE decoder returned an unexpected frame size");
     }
-    std::vector<std::uint8_t> gen_rgb(out_pixels * 3u);
-    for (std::size_t p = 0; p < out_pixels; ++p) {
-      for (int c = 0; c < 3; ++c) {
-        const double v = static_cast<double>(rgba[static_cast<std::size_t>(c) * out_pixels + p]) * 255.0;
-        const long q = std::lround(v);
-        gen_rgb[p * 3u + static_cast<std::size_t>(c)] =
-            static_cast<std::uint8_t>(std::clamp<long>(q, 0, 255));
-      }
-    }
-    if (out_w == width && out_h == height) {
-      res.frames = std::move(gen_rgb);
-    } else {
-      const int x0 = (out_w - width) / 2;
-      const int y0 = (out_h - height) / 2;
-      res.frames.resize(static_cast<std::size_t>(width) * std::size_t(height) * 3u);
-      for (int y = 0; y < height; ++y) {
-        const std::uint8_t* src = gen_rgb.data() + (static_cast<std::size_t>(y0 + y) * out_w + x0) * 3u;
-        std::uint8_t* dst = res.frames.data() + static_cast<std::size_t>(y) * width * 3u;
-        std::memcpy(dst, src, static_cast<std::size_t>(width) * 3u);
-      }
-    }
+    store_image(res, rgba, out_w, out_h);
     res.decode_ms = elapsed_ms(t_dec0);
     pm.decode_ms = res.decode_ms;
     pm.stage_ms = res.decode_ms;

@@ -380,6 +380,10 @@ void write_png(const std::uint8_t* rgb, int width, int height, const std::filesy
                std::string_view metadata_json = {});
 std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height,
                                      std::string_view metadata_json = {});
+void write_png(const std::uint8_t* rgb, int width, int height, const std::filesystem::path& path,
+               std::string_view metadata_json, std::span<const std::uint8_t> straight_alpha);
+std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height,
+                                   std::string_view metadata_json, std::span<const std::uint8_t> straight_alpha);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   std::string_view metadata_comment = {});
 std::optional<std::string> read_png_metadata(const std::filesystem::path& png);

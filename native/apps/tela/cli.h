@@ -35,6 +35,10 @@ inline std::string usage_text() {
       "                   [--latent-upscaler <name|path|none>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<n>][:sampler=<name>][:size=<WxH>|:x<scale>][:spark-warmup=<0..1>]]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
+      "       tela detect --checkpoint <file> --tokenizer <dir> --image <path> [--task <segmentation|detection|referring|point|count_box|count_point|ocr|ocr_grounding|visual_prompt|freeform>] [--query <text>] [--ref-box <x,y,w,h> ...] [--individual-masks] [--max-length <n>] [-o <dir>] [--device <n>] [--vram-budget <bytes>] [--no-vram-cache] [--emit-tokens]\n"
+      "       tela detect --checkpoint <SAM3.1 file> --image <path> -o <dir> [--query <categories> --tokenizer <dir>] [--box <x,y,w,h> ...]\n"
+      "                   [--positive-coords <x,y[;x,y...]>] [--negative-coords <x,y[;x,y...]>] [--threshold <0..1>] [--refine-iterations <n>]\n"
+      "                   [--detection-limit <-1|0|N>] [--individual-masks] [--device <n>] (-1 keeps all, 0 uses prompt limits, N caps each category)\n"
       "       tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N|auto>] ...] -o <out.mp4|out.png|out.safetensors> [--overlap <auto|N>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>] [--models <dir>] [--device <n>] [--vram-budget <spec>] [--ram-budget <spec>] [--spill-dir <dir>] [--quant vae-video-dec=<type>]\n"
       "       tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path> [--checkpoint <path>] [--family <name>] [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [--start-free] [--idle-unload-seconds <n>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>] [--key value ...]\n"
@@ -163,5 +167,6 @@ namespace quantize { int run(const std::vector<std::string>& args); }
 namespace refmod { int run(const std::vector<std::string>& args); }
 namespace http { int run(const std::vector<std::string>& args); }
 namespace pull { int run(const std::vector<std::string>& args); }
+namespace detect { int run(const std::vector<std::string>& args); }
 
 }

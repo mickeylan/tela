@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -19,6 +20,22 @@ namespace {
 #define CHECK(...) TELA_CHECK((__VA_ARGS__), #__VA_ARGS__)
 
 float bf16_to_float(const __nv_bfloat16& v) { return __bfloat162float(v); }
+
+std::vector<float> euler_step(const float* x, const float* velocity, std::size_t count, float sigma, float next_sigma) {
+  if (!x || !velocity) throw std::invalid_argument("euler_step: null buffer");
+  std::vector<float> out(count);
+  if (sigma == 0.0f) {
+    std::copy(x, x + count, out.begin());
+    return out;
+  }
+  const float dt = next_sigma - sigma;
+  for (std::size_t i = 0; i < count; ++i) {
+    const float denoised = x[i] - velocity[i] * sigma;
+    const float d = (x[i] - denoised) / sigma;
+    out[i] = x[i] + d * dt;
+  }
+  return out;
+}
 }
 
 int main() {

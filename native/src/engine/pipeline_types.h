@@ -135,6 +135,7 @@ struct RenderResult {
   std::vector<double> step_ms;
   std::size_t peak_bytes = 0;
   bool streamed_output = false;
+  std::vector<std::uint8_t> straight_alpha;
 };
 
 struct PreviewFramesView {

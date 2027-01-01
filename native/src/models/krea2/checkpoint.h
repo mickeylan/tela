@@ -11,18 +11,18 @@
 
 namespace tela::models::krea2 {
 
-struct TensorDesc {
+struct TensorSpec {
   Dtype dtype = Dtype::bf16;
   std::vector<std::int64_t> shape;
-  bool operator==(const TensorDesc&) const = default;
+  bool operator==(const TensorSpec&) const = default;
 };
 
 struct ExpectedTensor {
   std::string name;
-  TensorDesc desc;
+  TensorSpec desc;
 };
 
-using TensorLookup = std::function<std::optional<TensorDesc>(std::string_view)>;
+using TensorLookup = std::function<std::optional<TensorSpec>(std::string_view)>;
 
 struct StoredTensor {
   std::string name;

@@ -319,6 +319,10 @@ AudioStateView last_audio_state(const tela_engine* e) noexcept {
   return {e->last_result.audio_state, e->last_result.audio_latent_shape, e->last_result.audio_latent_ndim};
 }
 
+std::span<const std::uint8_t> last_image_alpha(const tela_engine* e) noexcept {
+  return e ? std::span<const std::uint8_t>(e->last_result.straight_alpha) : std::span<const std::uint8_t>{};
+}
+
 bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderIO& io, tela_outputs& outputs) {
   if (!engine) throw std::runtime_error("engine::render_stream: null engine");
   std::lock_guard<std::mutex> api_lk(engine->api_mu);

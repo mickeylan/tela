@@ -319,6 +319,150 @@ std::vector<std::uint8_t> read_file_bytes(const fs::path& path) {
   return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)), {});
 }
 
+std::vector<std::pair<std::string, std::string>> scan_png(const std::vector<std::uint8_t>& buf) {
+  check::require(buf.size() >= 8 && std::memcmp(buf.data(), "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG signature");
+  std::vector<std::pair<std::string, std::string>> chunks;
+  std::size_t pos = 8;
+  while (pos < buf.size()) {
+    check::require(pos + 12 <= buf.size(), "truncated PNG chunk header");
+    const std::uint32_t len = read_be32(buf.data() + pos);
+    check::require(pos + 12 + std::size_t(len) <= buf.size(), "truncated PNG chunk body");
+    const std::string type(reinterpret_cast<const char*>(buf.data() + pos + 4), 4);
+    const std::uint32_t want_crc = read_be32(buf.data() + pos + 8 + len);
+    const std::uint32_t got_crc = ieee_crc32(buf.data() + pos + 4, 4 + std::size_t(len));
+    check::require(got_crc == want_crc, "PNG CRC32 mismatch on chunk " + type);
+    chunks.emplace_back(type, std::string(reinterpret_cast<const char*>(buf.data() + pos + 8), len));
+    pos += 12 + std::size_t(len);
+  }
+  return chunks;
+}
+
+void require_png_rgba(const fs::path& path, const std::vector<std::uint8_t>& png, int width, int height,
+                      const std::vector<std::uint8_t>& rgb, const std::vector<std::uint8_t>& alpha,
+                      const std::string& metadata) {
+  const auto chunks = scan_png(png);
+  check::require(chunks.size() == (metadata.empty() ? 3u : 4u) && chunks.front().first == "IHDR" &&
+                     chunks.back().first == "IEND", "RGBA PNG chunk layout");
+  const std::string& header = chunks.front().second;
+  check::require(header.size() == 13 && header[8] == 8 && header[9] == 6, "RGBA PNG must be type 6, 8-bit");
+  const auto* dimensions = reinterpret_cast<const std::uint8_t*>(header.data());
+  check::require(read_be32(dimensions) == std::uint32_t(width) && read_be32(dimensions + 4) == std::uint32_t(height),
+                 "RGBA PNG dimensions");
+  check::require(chunks[metadata.empty() ? 1 : 2].first == "IDAT", "RGBA PNG IDAT order");
+  if (!metadata.empty())
+    check::require(chunks[1].first == "tEXt" && chunks[1].second == std::string("tela") + '\0' + metadata,
+                   "RGBA PNG metadata payload");
+  check::require(read_file_bytes(path) == png, "write_png alpha must equal encode_png alpha");
+  check::require(engine::read_png_metadata(path) == (metadata.empty() ? std::optional<std::string>{} : metadata),
+                 "RGBA PNG metadata roundtrip");
+  os::Process decoder({"ffmpeg", "-v", "error", "-nostdin", "-i", path.string(), "-frames:v", "1",
+                       "-f", "rawvideo", "-pix_fmt", "rgba", "-"}, false, true);
+  const auto decoded = decoder.read_all();
+  check::require(decoder.finish() == 0, "FFmpeg RGBA PNG decode");
+  check::require(decoded.size() == alpha.size() * 4, "RGBA PNG decoded byte count");
+  for (std::size_t pixel = 0; pixel < alpha.size(); ++pixel) {
+    for (std::size_t channel = 0; channel < 3; ++channel)
+      check::require(decoded[pixel * 4 + channel] == rgb[pixel * 3 + channel], "straight-alpha PNG RGB bytes");
+    check::require(decoded[pixel * 4 + 3] == alpha[pixel], "PNG alpha bytes");
+  }
+}
+
+void test_png_alpha(const fs::path& dir) {
+  const struct { int width; int height; int alpha; } cases[] = {
+      {1, 1, -1}, {1, 7, -1}, {7, 1, -1}, {7, 5, -1}, {137, 93, -1}, {263, 257, -1},
+      {7, 5, 0}, {7, 5, 1}, {7, 5, 127}, {7, 5, 128}, {7, 5, 254}, {7, 5, 255}};
+  for (const auto& c : cases) {
+    const std::size_t pixels = std::size_t(c.width) * std::size_t(c.height);
+    std::vector<std::uint8_t> rgb(pixels * 3), alpha(pixels);
+    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+      rgb[pixel * 3] = static_cast<std::uint8_t>(17 + pixel * 13);
+      rgb[pixel * 3 + 1] = static_cast<std::uint8_t>(53 + pixel * 7);
+      rgb[pixel * 3 + 2] = static_cast<std::uint8_t>(91 + pixel * 19);
+      alpha[pixel] = c.alpha < 0 ? static_cast<std::uint8_t>(pixel) : static_cast<std::uint8_t>(c.alpha);
+    }
+    const std::string metadata = c.alpha < 0 ? R"({"alpha":"straight"})" : "";
+    const fs::path path = dir / "png_alpha.png";
+    const auto png = engine::encode_png(rgb.data(), c.width, c.height, metadata, alpha);
+    engine::write_png(rgb.data(), c.width, c.height, path, metadata, alpha);
+    require_png_rgba(path, png, c.width, c.height, rgb, alpha, metadata);
+    if (c.height == 257) {
+      for (int stripes : {1, 2, 3, 8}) {
+        const auto forced = engine::media_detail::encode_png(rgb.data(), c.width, c.height, metadata, alpha, stripes);
+        check::write_text(path, std::string_view(reinterpret_cast<const char*>(forced.data()), forced.size()));
+        require_png_rgba(path, forced, c.width, c.height, rgb, alpha, metadata);
+      }
+    }
+    const auto legacy = engine::encode_png(rgb.data(), c.width, c.height, metadata);
+    const std::span<const std::uint8_t> empty(alpha.data(), std::size_t{0});
+    check::require(legacy == engine::encode_png(rgb.data(), c.width, c.height, metadata, {}) &&
+                       legacy == engine::encode_png(rgb.data(), c.width, c.height, metadata, empty),
+                   "empty alpha must use legacy RGB encoder");
+    const auto rgb_chunks = scan_png(legacy);
+    check::require(rgb_chunks.front().second.size() == 13 && rgb_chunks.front().second[8] == 8 &&
+                       rgb_chunks.front().second[9] == 2, "empty-alpha PNG must remain type 2, 8-bit");
+    engine::write_png(rgb.data(), c.width, c.height, path, metadata);
+    check::require(read_file_bytes(path) == legacy, "legacy PNG writer overload");
+    engine::write_png(rgb.data(), c.width, c.height, path, metadata, empty);
+    const auto picture = engine::read_picture(path);
+    check::require(read_file_bytes(path) == legacy && picture.width == c.width && picture.height == c.height &&
+                       picture.rgb == rgb, "RGB24 PNG behavior must be preserved");
+  }
+}
+
+void test_png_alpha_rejection(const fs::path& dir) {
+  std::vector<std::uint8_t> rgb(18, 0x53), alpha(24, 0x7f);
+  const fs::path absent = dir / "png_alpha_rejected.png", existing = dir / "png_alpha_untouched.png";
+  check::write_text(existing, "untouched");
+  const auto original = read_file_bytes(existing);
+  auto require_rejected = [&](const std::uint8_t* data, int width, int height,
+                              std::span<const std::uint8_t> plane, std::string_view message) {
+    const auto encoded_error = check::error_of([&] { (void)engine::encode_png(data, width, height, {}, plane); });
+    check::require(encoded_error.find(message) != std::string::npos, "PNG encode input rejection: " + encoded_error);
+    for (const auto& path : {absent, existing}) {
+      const auto written_error = check::error_of([&] { engine::write_png(data, width, height, path, {}, plane); });
+      check::require(written_error.find(message) != std::string::npos, "PNG write input rejection: " + written_error);
+    }
+    check::require(!fs::exists(absent) && read_file_bytes(existing) == original, "invalid PNG must not touch files");
+  };
+  for (std::size_t count : {std::size_t{5}, std::size_t{7}, std::size_t{18}, std::size_t{24}})
+    require_rejected(rgb.data(), 3, 2, std::span<const std::uint8_t>(alpha).first(count), "alpha");
+  require_rejected(rgb.data(), std::numeric_limits<int>::max(), std::numeric_limits<int>::max(), alpha, "alpha");
+  for (const auto plane : {std::span<const std::uint8_t>{}, std::span<const std::uint8_t>(alpha).first(6)}) {
+    require_rejected(nullptr, 3, 2, plane, "dimensions");
+    require_rejected(rgb.data(), 0, 2, plane, "dimensions");
+    require_rejected(rgb.data(), 3, 0, plane, "dimensions");
+    require_rejected(rgb.data(), -1, 2, plane, "dimensions");
+    require_rejected(rgb.data(), 3, -1, plane, "dimensions");
+  }
+}
+
+void test_png_stripes() {
+  for (int height : {1, 2, 7, 25, std::numeric_limits<int>::max()}) {
+    for (int stripes = 1; stripes <= std::min(8, height); ++stripes) {
+      int previous = engine::media_detail::png_stripe_begin(height, stripes, 0);
+      check::require(previous == 0, "PNG first stripe begins at zero");
+      for (int index = 1; index <= stripes; ++index) {
+        const int next = engine::media_detail::png_stripe_begin(height, stripes, index);
+        check::require(next > previous && next <= height &&
+                           std::int64_t(next) == std::int64_t(height) * index / stripes, "PNG stripe partition");
+        previous = next;
+      }
+      check::require(previous == height, "PNG stripes cover all rows");
+    }
+  }
+  const struct { int height; int stripes; int index; } invalid[] = {
+      {0, 1, 0}, {-1, 1, 0}, {7, 0, 0}, {7, -1, 0}, {7, 8, 0}, {7, 2, -1}, {7, 2, 3}};
+  for (const auto& c : invalid)
+    check::require(check::error_of([&] {
+      (void)engine::media_detail::png_stripe_begin(c.height, c.stripes, c.index);
+    }).find("stripe partition") != std::string::npos, "invalid PNG stripe partition rejection");
+  const std::uint8_t rgb[3] = {17, 53, 91};
+  for (int stripes : {-1, 2})
+    check::require(check::error_of([&] {
+      (void)engine::media_detail::encode_png(rgb, 1, 1, {}, {}, stripes);
+    }).find("stripe partition") != std::string::npos, "invalid PNG encoder stripe count");
+}
+
 void test_png_and_mp4_metadata(const fs::path& dir) {
   constexpr int w = 32, h = 24;
   std::vector<std::uint8_t> rgb(std::size_t(w) * h * 3);
@@ -346,24 +490,6 @@ void test_png_and_mp4_metadata(const fs::path& dir) {
   const std::vector<std::uint8_t> raw_a = read_file_bytes(plain_a);
   const std::vector<std::uint8_t> raw_b = read_file_bytes(plain_b);
   check::require(raw_a == raw_b, "write_image with empty metadata must be byte-identical to default");
-
-  auto scan_png = [](const std::vector<std::uint8_t>& buf) {
-    check::require(buf.size() >= 8 && std::memcmp(buf.data(), "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG signature");
-    std::vector<std::pair<std::string, std::string>> chunks;
-    std::size_t pos = 8;
-    while (pos < buf.size()) {
-      check::require(pos + 12 <= buf.size(), "truncated PNG chunk header");
-      const std::uint32_t len = read_be32(buf.data() + pos);
-      check::require(pos + 12 + std::size_t(len) <= buf.size(), "truncated PNG chunk body");
-      const std::string type(reinterpret_cast<const char*>(buf.data() + pos + 4), 4);
-      const std::uint32_t want_crc = read_be32(buf.data() + pos + 8 + len);
-      const std::uint32_t got_crc = ieee_crc32(buf.data() + pos + 4, 4 + std::size_t(len));
-      check::require(got_crc == want_crc, "PNG CRC32 mismatch on chunk " + type);
-      chunks.emplace_back(type, std::string(reinterpret_cast<const char*>(buf.data() + pos + 8), len));
-      pos += 12 + std::size_t(len);
-    }
-    return chunks;
-  };
 
   const auto plain_chunks = scan_png(raw_a);
   for (const auto& [type, _] : plain_chunks)
@@ -510,6 +636,9 @@ int main() {
       engine::validate_video_encode({16, "yuv420p", "auto", "p4"});
 
       check::require(has_tool("ffmpeg") && has_tool("ffprobe"), "ffmpeg and ffprobe must be on PATH");
+      test_png_stripes();
+      test_png_alpha_rejection(dir);
+      test_png_alpha(dir);
 
       const fs::path def_mp4 = dir / "default-crf16.mp4";
       engine::write_clip(sout, def_mp4);

@@ -1,5 +1,8 @@
 #include "models/krea2/text.h"
 
+#include "core/arena.h"
+#include "core/bump.h"
+#include "core/pinned_uploader.h"
 #include "kernels/linear/linear.h"
 #include "models/common/quantize.h"
 #include "models/krea2/checkpoint.h"
@@ -37,39 +40,18 @@ constexpr std::array<const char*, k_linears> k_lin_names = {"self_attn.q_proj", 
                                                             "self_attn.v_proj", "self_attn.o_proj",
                                                             "mlp.gate_proj",    "mlp.up_proj",
                                                             "mlp.down_proj"};
-constexpr std::size_t k_i8_stage_bytes = std::size_t(EFF) * EH;
-constexpr std::size_t k_bf16_stage_bytes = std::size_t(EFF) * EH;
-
-template <class T>
-void alloc_buf(T*& ptr, std::size_t count) {
-  check_cuda(cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)), "allocation");
-}
-
-template <class T>
-void free_buf(T*& ptr) noexcept {
-  if (ptr) cudaFree(ptr);
-  ptr = nullptr;
-}
+constexpr std::size_t k_stage_elements = std::size_t(EFF) * EH;
 
 }
 
 struct TextEncoder::Impl {
-  struct UploadStage {
-    void* host = nullptr;
-    bool pinned = false;
-    std::size_t cap = 0;
-    cudaEvent_t ev = nullptr;
-    bool pending = false;
-  };
-  static constexpr int kUploadSlots = 8;
-  std::array<UploadStage, kUploadSlots> upload_stages{};
-  int upload_next = 0;
+  Arena weights;
+  Arena scratch;
+  PinnedUploader uploader{"krea2_text_upload"};
 
   std::shared_ptr<const Safetensors> st;
   ByteSource embed{};
-  std::vector<std::byte> host_scratch;
 
-  // Per-layer weights: layer 0 is BF16, layers 1..35 are INT8 ConvRot-256.
   std::array<ByteSource, k_linears> bf16_w0{};
   std::vector<std::array<ByteSource, k_linears>> i8_w;
   std::vector<std::array<float*, k_linears>> layer_scales;
@@ -99,110 +81,46 @@ struct TextEncoder::Impl {
     return norm_dev + std::size_t(layer) * k_norm_stride + offset;
   }
 
-  void release() noexcept {
-    free_buf(h);
-    free_buf(nrm);
-    free_buf(q);
-    free_buf(k);
-    free_buf(v);
-    free_buf(ao);
-    free_buf(mg);
-    free_buf(mu);
-    free_buf(ma);
-    free_buf(delta);
-    free_buf(taps_dev);
-    if (qws) cudaFree(qws);
-    qws = nullptr;
-    free_buf(cos_dev);
-    free_buf(sin_dev);
-    cap_rows = 0;
+  void layout_weights(Bump& bump, std::size_t norms, std::size_t scales) {
+    norm_dev = bump.alloc<__nv_bfloat16>(norms);
+    scales_dev = bump.alloc<float>(scales);
+    i8_stage = bump.alloc<std::int8_t>(k_stage_elements);
+    bf16_stage = bump.alloc<__nv_bfloat16>(k_stage_elements);
   }
 
-  void ensure(int rows) {
-    if (rows <= cap_rows) return;
-    release();
+  void layout_scratch(Bump& bump, int rows) {
     const std::size_t r = std::size_t(rows);
-    alloc_buf(h, r * EH);
-    alloc_buf(nrm, r * EH);
-    alloc_buf(q, r * EQ);
-    alloc_buf(k, r * EKV);
-    alloc_buf(v, r * EKV);
-    alloc_buf(ao, r * EQ);
-    alloc_buf(mg, r * EFF);
-    alloc_buf(mu, r * EFF);
-    alloc_buf(ma, r * EFF);
-    alloc_buf(delta, r * EH);
-    alloc_buf(taps_dev, r * EH * k_text_layers);
-    const std::size_t qbytes = linear::int8::coded_bytes(linear::Input::plain, rows, EFF);
-    check_cuda(cudaMalloc(&qws, qbytes), "linear workspace");
-    alloc_buf(cos_dev, r * (k_head_dim / 2));
-    alloc_buf(sin_dev, r * (k_head_dim / 2));
+    h = bump.alloc<__nv_bfloat16>(r * EH);
+    nrm = bump.alloc<__nv_bfloat16>(r * EH);
+    q = bump.alloc<__nv_bfloat16>(r * EQ);
+    k = bump.alloc<__nv_bfloat16>(r * EKV);
+    v = bump.alloc<__nv_bfloat16>(r * EKV);
+    ao = bump.alloc<__nv_bfloat16>(r * EQ);
+    mg = bump.alloc<__nv_bfloat16>(r * EFF);
+    mu = bump.alloc<__nv_bfloat16>(r * EFF);
+    ma = bump.alloc<__nv_bfloat16>(r * EFF);
+    delta = bump.alloc<__nv_bfloat16>(r * EH);
+    taps_dev = bump.alloc<__nv_bfloat16>(r * EH * k_text_layers);
+    qws = bump.alloc(linear::int8::coded_bytes(linear::Input::plain, rows, EFF));
+    cos_dev = bump.alloc<float>(r * (k_head_dim / 2));
+    sin_dev = bump.alloc<float>(r * (k_head_dim / 2));
+  }
+
+  void prepare(int rows) {
+    if (rows <= cap_rows) return;
+    cap_rows = 0;
+    Bump measure = Bump::measure();
+    layout_scratch(measure, rows);
+    scratch.ensure(measure.bytes());
+    Bump layout = Bump::over(scratch.at(0), scratch.capacity());
+    layout_scratch(layout, rows);
     cap_rows = rows;
-  }
-
-  static void* alloc_host_buffer(std::size_t bytes, bool& pinned) {
-    if (bytes == 0) return nullptr;
-    void* p = nullptr;
-    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess) {
-      pinned = true;
-      return p;
-    }
-    cudaGetLastError();
-    pinned = false;
-    return new std::byte[bytes];
-  }
-
-  static void free_host_buffer(void* p, bool pinned) noexcept {
-    if (!p) return;
-    if (pinned) cudaFreeHost(p);
-    else delete[] static_cast<std::byte*>(p);
-  }
-
-  UploadStage& acquire_stage(std::size_t bytes) {
-    UploadStage& s = upload_stages[static_cast<std::size_t>(upload_next)];
-    upload_next = (upload_next + 1) % kUploadSlots;
-    if (s.pending) {
-      check_cuda(cudaEventSynchronize(s.ev), "stage sync");
-      s.pending = false;
-    }
-    if (s.cap < bytes) {
-      if (s.host) free_host_buffer(s.host, s.pinned);
-      s.host = alloc_host_buffer(bytes, s.pinned);
-      s.cap = bytes;
-    }
-    if (!s.ev) check_cuda(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming), "stage event");
-    return s;
-  }
-
-  void release_stages() noexcept {
-    for (UploadStage& s : upload_stages) {
-      if (s.host) free_host_buffer(s.host, s.pinned);
-      s.host = nullptr;
-      s.cap = 0;
-      if (s.ev) cudaEventDestroy(s.ev);
-      s.ev = nullptr;
-      s.pending = false;
-    }
-  }
-
-  void upload(const ByteSource& src, void* dst, std::size_t bytes, cudaStream_t stream) {
-    if (bytes == 0) return;
-    UploadStage& s = acquire_stage(bytes);
-    if (src.file) {
-      src.file->read_cached(src.offset_bytes, s.host, bytes);
-    } else if (const std::byte* p = src.ptr()) {
-      std::memcpy(s.host, p, bytes);
-    }
-    check_cuda(cudaMemcpyAsync(dst, s.host, bytes, cudaMemcpyHostToDevice, stream), "weight upload");
-    check_cuda(cudaEventRecord(s.ev, stream), "stage record");
-    s.pending = true;
   }
 
   void linear_coded(int layer, int which, const linear::Coded& xc, __nv_bfloat16* y, cudaStream_t stream) {
     const int out_rows = k_lin_rows[std::size_t(which)];
     const int cols = k_lin_cols[std::size_t(which)];
-    const std::size_t bytes = std::size_t(out_rows) * cols;
-    upload(i8_w[std::size_t(layer - 1)][std::size_t(which)], i8_stage, bytes, stream);
+    uploader.upload(i8_stage, i8_w[std::size_t(layer - 1)][std::size_t(which)], stream);
     const linear::Weight w{.codes = i8_stage,
                            .scale = layer_scales[std::size_t(layer - 1)][std::size_t(which)],
                            .rows = out_rows,
@@ -214,14 +132,12 @@ struct TextEncoder::Impl {
     const int out_rows = k_lin_rows[std::size_t(which)];
     const int cols = k_lin_cols[std::size_t(which)];
     if (layer == 0) {
-      const std::size_t bytes = std::size_t(out_rows) * cols * sizeof(__nv_bfloat16);
-      upload(bf16_w0[std::size_t(which)], bf16_stage, bytes, stream);
+      uploader.upload(bf16_stage, bf16_w0[std::size_t(which)], stream);
       const linear::Coded xc{x, nullptr, rows, cols};
       const linear::Weight w{.codes = bf16_stage, .scale = nullptr, .rows = out_rows, .cols = cols};
       linear::bf16::multiply(xc, w, y, stream);
     } else {
-      const std::size_t bytes = std::size_t(out_rows) * cols;
-      upload(i8_w[std::size_t(layer - 1)][std::size_t(which)], i8_stage, bytes, stream);
+      uploader.upload(i8_stage, i8_w[std::size_t(layer - 1)][std::size_t(which)], stream);
       const linear::Coded xc = linear::int8::quantize(linear::Input::plain, x, rows, cols, qws, stream);
       const linear::Weight w{.codes = i8_stage,
                              .scale = layer_scales[std::size_t(layer - 1)][std::size_t(which)],
@@ -300,14 +216,13 @@ TextEncoder::TextEncoder(std::shared_ptr<const Safetensors> checkpoint, cudaStre
     }
   }
 
-  alloc_buf(im.norm_dev, norm_host.size());
-  check_cuda(cudaMemcpy(im.norm_dev, norm_host.data(), norm_host.size() * sizeof(__nv_bfloat16),
-                        cudaMemcpyHostToDevice),
-             "norm upload");
-  alloc_buf(im.scales_dev, scales_host.size());
-  check_cuda(cudaMemcpy(im.scales_dev, scales_host.data(), scales_host.size() * sizeof(float),
-                        cudaMemcpyHostToDevice),
-             "scale upload");
+  Bump measure = Bump::measure();
+  im.layout_weights(measure, norm_host.size(), scales_host.size());
+  im.weights.ensure(measure.bytes());
+  Bump layout = Bump::over(im.weights.at(0), im.weights.capacity());
+  im.layout_weights(layout, norm_host.size(), scales_host.size());
+  im.uploader.upload(im.norm_dev, norm_host.data(), norm_host.size() * sizeof(__nv_bfloat16), stream);
+  im.uploader.upload(im.scales_dev, scales_host.data(), scales_host.size() * sizeof(float), stream);
   std::size_t scale_cursor = 0;
   im.layer_scales.resize(k_encoder_layers - 1);
   for (int layer = 1; layer < k_encoder_layers; ++layer) {
@@ -316,37 +231,16 @@ TextEncoder::TextEncoder(std::shared_ptr<const Safetensors> checkpoint, cudaStre
       scale_cursor += std::size_t(k_lin_rows[std::size_t(which)]);
     }
   }
-  check_cuda(cudaMalloc(reinterpret_cast<void**>(&im.i8_stage), k_i8_stage_bytes), "i8 stage");
-  alloc_buf(im.bf16_stage, k_bf16_stage_bytes);
-  {
-    const std::size_t i8 = k_i8_stage_bytes;
-    const std::size_t bf = 2 * k_bf16_stage_bytes;
-    const std::size_t caps[Impl::kUploadSlots] = {i8, i8, i8, i8, bf, bf, bf, i8};
-    for (int i = 0; i < Impl::kUploadSlots; ++i) {
-      Impl::UploadStage& s = im.upload_stages[std::size_t(i)];
-      s.host = Impl::alloc_host_buffer(caps[i], s.pinned);
-      s.cap = caps[i];
-      check_cuda(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming), "stage event");
-    }
-  }
-  (void)stream;
+  gpu::sync_setup(stream);
 }
 
-TextEncoder::~TextEncoder() {
-  if (!impl_) return;
-  Impl& im = *impl_;
-  im.release();
-  im.release_stages();
-  free_buf(im.norm_dev);
-  free_buf(im.scales_dev);
-  free_buf(im.i8_stage);
-  free_buf(im.bf16_stage);
-}
+TextEncoder::~TextEncoder() = default;
 
 void TextEncoder::free_vram(cudaStream_t stream) noexcept {
   if (!impl_) return;
-  impl_->release();
-  if (stream) cudaStreamSynchronize(stream);
+  gpu::drain_teardown(stream);
+  impl_->scratch.release();
+  impl_->cap_rows = 0;
 }
 
 std::vector<__nv_bfloat16> TextEncoder::encode(std::span<const std::int32_t> ids, int cut,
@@ -356,7 +250,7 @@ std::vector<__nv_bfloat16> TextEncoder::encode(std::span<const std::int32_t> ids
   if (rows <= 0) throw std::invalid_argument("krea2 text encoder: empty token sequence");
   if (cut < 0 || cut >= rows) throw std::invalid_argument("krea2 text encoder: cut out of range");
   const int out_rows = rows - cut;
-  im.ensure(rows);
+  im.prepare(rows);
   const std::size_t r = std::size_t(rows);
 
   std::vector<__nv_bfloat16> embed_host(r * EH);
@@ -372,9 +266,7 @@ std::vector<__nv_bfloat16> TextEncoder::encode(std::span<const std::int32_t> ids
       im.embed.file->read_cached(im.embed.offset_bytes + std::size_t(id) * row_bytes, dst, row_bytes);
     }
   }
-  check_cuda(cudaMemcpy(im.h, embed_host.data(), embed_host.size() * sizeof(__nv_bfloat16),
-                        cudaMemcpyHostToDevice),
-             "embed upload");
+  im.uploader.upload(im.h, embed_host.data(), embed_host.size() * sizeof(__nv_bfloat16), stream);
 
   const int half = k_head_dim / 2;
   std::vector<float> cos_host(r * half), sin_host(r * half);
@@ -387,10 +279,8 @@ std::vector<__nv_bfloat16> TextEncoder::encode(std::span<const std::int32_t> ids
       sin_host[std::size_t(i) * half + j] = static_cast<float>(std::sin(ang));
     }
   }
-  check_cuda(cudaMemcpy(im.cos_dev, cos_host.data(), cos_host.size() * sizeof(float), cudaMemcpyHostToDevice),
-             "rope cos upload");
-  check_cuda(cudaMemcpy(im.sin_dev, sin_host.data(), sin_host.size() * sizeof(float), cudaMemcpyHostToDevice),
-             "rope sin upload");
+  im.uploader.upload(im.cos_dev, cos_host.data(), cos_host.size() * sizeof(float), stream);
+  im.uploader.upload(im.sin_dev, sin_host.data(), sin_host.size() * sizeof(float), stream);
 
   std::vector<__nv_bfloat16> out(std::size_t(out_rows) * k_text_layers * k_text_width);
   int tap_index = 0;
@@ -440,10 +330,7 @@ std::vector<__nv_bfloat16> TextEncoder::encode(std::span<const std::int32_t> ids
   }
   if (tap_index != k_text_layers) throw std::runtime_error("krea2 text encoder: not all taps were captured");
   std::vector<__nv_bfloat16> taps_all(r * EH * k_text_layers);
-  check_cuda(cudaStreamSynchronize(stream), "taps sync");
-  check_cuda(cudaMemcpy(taps_all.data(), im.taps_dev, taps_all.size() * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToHost),
-             "taps download");
+  im.uploader.download(taps_all.data(), im.taps_dev, taps_all.size() * sizeof(__nv_bfloat16), stream);
   for (int t = 0; t < k_text_layers; ++t) {
     const __nv_bfloat16* src = taps_all.data() + (std::size_t(t) * r + std::size_t(cut)) * EH;
     for (int i = 0; i < out_rows; ++i) {

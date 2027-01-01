@@ -121,6 +121,8 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
   if (r >= max_rows || slot >= total_heads) return;
 
   const bool paired_qk = (a.q_heads == a.kv_heads && a.kv_out == nullptr && a.kv_rows == a.rows);
+  const int vout_rows = (a.kv_out_rows > 0) ? a.kv_out_rows : a.kv_rows;
+  const long long vout_head_stride = (a.kv_out_head_stride > 0) ? a.kv_out_head_stride : std::size_t(vout_rows) * D;
   bool is_q = false;
   int h = 0;
   if (paired_qk) {
@@ -130,7 +132,8 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
     if (r >= a.kv_rows) return;
     h = slot - a.q_heads - a.kv_heads;
     const T* src = reinterpret_cast<const T*>(a.v) + std::size_t(r) * a.kv_row_stride + std::size_t(h) * a.kv_head_stride;
-    T* dst = reinterpret_cast<T*>(a.kv_out) + (std::size_t(a.kv_heads + h) * a.kv_rows + r) * D;
+    T* dst = reinterpret_cast<T*>(a.kv_out) + std::size_t(a.kv_heads + h) * vout_head_stride +
+             std::size_t(a.kv_out_row + r) * D;
     copy_head<D, T>(dst, src, lane);
     return;
   } else {
@@ -144,7 +147,10 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
   const long long r_stride = is_q ? a.row_stride : a.kv_row_stride;
   const long long h_stride = is_q ? a.head_stride : a.kv_head_stride;
   T* ptr = reinterpret_cast<T*>(is_q ? a.q : a.k) + std::size_t(r) * r_stride + std::size_t(h) * h_stride;
-  T* kv_dst = (!is_q && a.kv_out != nullptr) ? (reinterpret_cast<T*>(a.kv_out) + (std::size_t(h) * a.kv_rows + r) * D) : nullptr;
+  T* kv_dst = (!is_q && a.kv_out != nullptr)
+                  ? (reinterpret_cast<T*>(a.kv_out) + std::size_t(h) * vout_head_stride +
+                     std::size_t(a.kv_out_row + r) * D)
+                  : nullptr;
 
   if (!is_q && a.norm == Norm::none && !has_rope) {
     if (kv_dst != nullptr) copy_head<D, T>(kv_dst, ptr, lane);
@@ -714,10 +720,19 @@ void attend(const Args& args, cudaStream_t stream) {
            "flash::attend: Norm::rms_weight requires q_norm and k_norm");
   TELA_CHECK(args.kv_rows >= 0, "flash::attend: negative kv_rows");
   TELA_CHECK(args.kv_row_stride >= 0 && args.kv_head_stride >= 0, "flash::attend: negative kv stride");
+  TELA_CHECK(args.kv_out_row >= 0 && args.kv_out_rows >= 0 && args.kv_out_head_stride >= 0,
+             "flash::attend: negative kv_out layout");
   Args normalized = args;
   if (normalized.kv_rows <= 0) normalized.kv_rows = normalized.rows;
   if (normalized.kv_row_stride <= 0) normalized.kv_row_stride = normalized.row_stride;
   if (normalized.kv_head_stride <= 0) normalized.kv_head_stride = normalized.head_stride;
+  if (normalized.kv_out_rows <= 0) normalized.kv_out_rows = normalized.kv_rows;
+  TELA_CHECK(!normalized.kv_out || normalized.kv_rows <= normalized.kv_out_rows - normalized.kv_out_row,
+             "flash::attend: kv_out row range exceeds kv_out_rows");
+  const long long vout_min_stride = static_cast<long long>(normalized.kv_out_rows) * normalized.head_dim;
+  if (normalized.kv_out_head_stride <= 0) normalized.kv_out_head_stride = vout_min_stride;
+  TELA_CHECK(normalized.kv_out_head_stride >= vout_min_stride,
+             "flash::attend: kv_out_head_stride below kv_out_rows * head_dim");
   const bool has_rope = (normalized.rope != nullptr && normalized.rope_pairs > 0);
   TELA_CHECK(!(has_rope && normalized.kv_rows != normalized.rows),
            "flash::attend: fused RoPE requires kv_rows == rows");

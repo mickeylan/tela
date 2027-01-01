@@ -184,6 +184,12 @@ int main() {
       const double err = rel_l2(got_mu, want_mu);
       std::printf("qwen_image21_edit vae encoder mu rel_l2=%.6f max_abs=%.6f\n", err, max_abs);
       CHECK(err < 0.01);
+
+      CHECK(h > 16 || w > 16);
+      std::vector<float> smaller_mu;
+      vae.encode_mu_f32(pixels.data(), 16, 16, smaller_mu, nullptr);
+      CHECK(smaller_mu.size() == models::qwen_image21::k_latent_channels);
+      CHECK(std::all_of(smaller_mu.begin(), smaller_mu.end(), [](float value) { return std::isfinite(value); }));
     }
 
     const std::filesystem::path te_path =

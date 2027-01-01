@@ -194,6 +194,7 @@ struct AudioStateView {
   int ndim = 0;
 };
 AudioStateView last_audio_state(const tela_engine* engine) noexcept;
+std::span<const std::uint8_t> last_image_alpha(const tela_engine* engine) noexcept;
 bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderIO& io, tela_outputs& outputs);
 const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept;
 ModelSpec active_model_spec(const tela_engine* engine) noexcept;

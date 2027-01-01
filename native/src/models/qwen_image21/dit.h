@@ -12,8 +12,6 @@
 
 namespace tela::models::qwen_image21 {
 
-// Normalized [64, h, w] float32 latent (CHW), matching Comfy's
-// latent_format.process_in output. h/w are the latent grid dimensions.
 struct RefLatent {
   int h = 0;
   int w = 0;
@@ -71,10 +69,6 @@ class Dit {
   bool loaded() const noexcept;
 
   void prepare(const __nv_bfloat16* context, int n_text, int h, int w, PreparedContext& out, cudaStream_t stream);
-  // Edit preparation: context is the filtered [n_text, 4096] Qwen3VL state,
-  // refs are normalized VAE latents, and image_slots are offsets into the
-  // filtered context where each reference is spliced. Target rows are the
-  // trailing target_h * target_w rows.
   void prepare_edit(const __nv_bfloat16* context, int n_text, std::span<const RefLatent> refs,
                     std::span<const int> image_slots, int target_h, int target_w, PreparedContext& out,
                     cudaStream_t stream);

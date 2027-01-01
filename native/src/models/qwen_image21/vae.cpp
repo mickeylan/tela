@@ -1,5 +1,6 @@
 #include "models/qwen_image21/vae.h"
 
+#include "core/pinned_uploader.h"
 #include "kernels/linear/blas.h"
 #include "models/qwen_image21/checkpoint.h"
 #include "models/qwen_image21/config.h"
@@ -65,7 +66,18 @@ struct FMap {
   std::size_t count() const noexcept { return pixels() * C; }
 };
 
-ConvW load_conv(const Safetensors& st, const std::string& key) {
+struct VaeWeights {
+  const Safetensors& st;
+  PinnedUploader& transfers;
+  cudaStream_t stream;
+
+  ConvW conv(const std::string& key);
+  NormW norm(const std::string& key, int channels);
+  ResBlock resblock(const std::string& path, int ci, int co);
+  AttentionW attention(const std::string& path, int dim);
+};
+
+ConvW VaeWeights::conv(const std::string& key) {
   const TensorView& tv = st.at(key + ".weight");
   if (tv.dtype != Dtype::bf16) throw_schema_error(st, key + ".weight is not BF16");
   int co = 0, ci = 0, kh = 0, kw = 0;
@@ -109,14 +121,12 @@ ConvW load_conv(const Safetensors& st, const std::string& key) {
   out.k_pad = static_cast<int>(Kpad);
   out.w.allocate(packed.size() * sizeof(bf16), "VAE conv weight");
   out.b.allocate(bias.size() * sizeof(bf16), "VAE conv bias");
-  check_cuda(cudaMemcpy(out.w.raw(), packed.data(), packed.size() * sizeof(bf16), cudaMemcpyHostToDevice),
-             "VAE weight upload");
-  check_cuda(cudaMemcpy(out.b.raw(), bias.data(), bias.size() * sizeof(bf16), cudaMemcpyHostToDevice),
-             "VAE bias upload");
+  transfers.upload(out.w.raw(), packed.data(), packed.size() * sizeof(bf16), stream);
+  transfers.upload(out.b.raw(), bias.data(), bias.size() * sizeof(bf16), stream);
   return out;
 }
 
-NormW load_norm(const Safetensors& st, const std::string& key, int channels) {
+NormW VaeWeights::norm(const std::string& key, int channels) {
   const TensorView& tv = st.at(key);
   if (tv.dtype != Dtype::bf16) throw_schema_error(st, key + " is not BF16");
   const std::vector<bf16> gamma = read_bf16_as_bf16(st, key);
@@ -124,27 +134,26 @@ NormW load_norm(const Safetensors& st, const std::string& key, int channels) {
   NormW out;
   out.c = channels;
   out.gamma.allocate(gamma.size() * sizeof(bf16), "VAE norm gamma");
-  check_cuda(cudaMemcpy(out.gamma.raw(), gamma.data(), gamma.size() * sizeof(bf16), cudaMemcpyHostToDevice),
-             "VAE gamma upload");
+  transfers.upload(out.gamma.raw(), gamma.data(), gamma.size() * sizeof(bf16), stream);
   return out;
 }
 
-ResBlock load_resblock(const Safetensors& st, const std::string& p, int ci, int co) {
+ResBlock VaeWeights::resblock(const std::string& p, int ci, int co) {
   ResBlock b;
-  b.n1 = load_norm(st, p + ".residual.0.gamma", ci);
-  b.c1 = load_conv(st, p + ".residual.2");
-  b.n2 = load_norm(st, p + ".residual.3.gamma", co);
-  b.c2 = load_conv(st, p + ".residual.6");
+  b.n1 = norm(p + ".residual.0.gamma", ci);
+  b.c1 = conv(p + ".residual.2");
+  b.n2 = norm(p + ".residual.3.gamma", co);
+  b.c2 = conv(p + ".residual.6");
   b.has_shortcut = (ci != co);
-  if (b.has_shortcut) b.shortcut = load_conv(st, p + ".shortcut");
+  if (b.has_shortcut) b.shortcut = conv(p + ".shortcut");
   return b;
 }
 
-AttentionW load_attention(const Safetensors& st, const std::string& p, int dim) {
+AttentionW VaeWeights::attention(const std::string& p, int dim) {
   AttentionW a;
-  a.norm = load_norm(st, p + ".norm.gamma", dim);
-  a.to_qkv = load_conv(st, p + ".to_qkv");
-  a.proj = load_conv(st, p + ".proj");
+  a.norm = norm(p + ".norm.gamma", dim);
+  a.to_qkv = conv(p + ".to_qkv");
+  a.proj = conv(p + ".proj");
   return a;
 }
 
@@ -186,6 +195,7 @@ struct VaeDecoder::Impl {
   DevBuffer attn_scores;
   DevBuffer attn_p;
   DevBuffer attn_vt;
+  PinnedUploader transfers{"qwen_image21_vae"};
 
   cudaStream_t stream_ = nullptr;
 
@@ -305,11 +315,12 @@ void VaeDecoder::load(const Safetensors& st, cudaStream_t stream) {
   if (m.loaded_) throw std::runtime_error("qwen_image21: VAE already loaded");
   validate_vae(st);
   m.stream_ = stream;
-  m.conv2 = load_conv(st, "conv2");
-  m.decoder_conv1 = load_conv(st, "decoder.conv1");
-  m.mid[0] = load_resblock(st, "decoder.middle.0", 1152, 1152);
-  m.attn = load_attention(st, "decoder.middle.1", 1152);
-  m.mid[1] = load_resblock(st, "decoder.middle.2", 1152, 1152);
+  VaeWeights weights{st, m.transfers, stream};
+  m.conv2 = weights.conv("conv2");
+  m.decoder_conv1 = weights.conv("decoder.conv1");
+  m.mid[0] = weights.resblock("decoder.middle.0", 1152, 1152);
+  m.attn = weights.attention("decoder.middle.1", 1152);
+  m.mid[1] = weights.resblock("decoder.middle.2", 1152, 1152);
   const int dims[6] = {1152, 1152, 1152, 576, 288, 144};
   for (int i = 0; i < 5; ++i) {
     UpStage& s = m.up[i];
@@ -318,17 +329,18 @@ void VaeDecoder::load(const Safetensors& st, cudaStream_t stream) {
     const std::string p = "decoder.upsamples." + std::to_string(i);
     for (int j = 0; j < 3; ++j) {
       const int ci = (j == 0) ? s.in_dim : s.out_dim;
-      s.r[j] = load_resblock(st, p + ".upsamples." + std::to_string(j), ci, s.out_dim);
+      s.r[j] = weights.resblock(p + ".upsamples." + std::to_string(j), ci, s.out_dim);
     }
     s.has_resample = (i != 4);
     if (s.has_resample) {
-      s.resample = load_conv(st, p + ".upsamples.3.resample.1");
+      s.resample = weights.conv(p + ".upsamples.3.resample.1");
       s.ft = (i < 3) ? 2 : 1;
       s.fs = 2;
     }
   }
-  m.head_norm = load_norm(st, "decoder.head.0.gamma", 144);
-  m.head_conv = load_conv(st, "decoder.head.2");
+  m.head_norm = weights.norm("decoder.head.0.gamma", 144);
+  m.head_conv = weights.conv("decoder.head.2");
+  gpu::sync_setup(stream);
   m.loaded_ = true;
 }
 
@@ -376,10 +388,7 @@ void VaeDecoder::decode_rgba_f32(const float* latent_chw_f32, int h, int w, std:
   vae_kern::postprocess_rgba_chw(raw.data.data<bf16>(), rgba_dev.data<float>(),
                                  static_cast<int>(out_pixels), stream);
   rgba_chw_f32.resize(out_pixels * 4);
-  check_cuda(cudaMemcpyAsync(rgba_chw_f32.data(), rgba_dev.data<float>(), rgba_dev.bytes(),
-                             cudaMemcpyDeviceToHost, stream),
-             "VAE rgba download");
-  check_cuda(cudaStreamSynchronize(stream), "VAE decode synchronize");
+  m.transfers.download(rgba_chw_f32.data(), rgba_dev.raw(), rgba_chw_f32.size() * sizeof(float), stream);
 }
 
 struct VaeEncoder::Impl {
@@ -396,6 +405,7 @@ struct VaeEncoder::Impl {
   DevBuffer attn_scores;
   DevBuffer attn_p;
   DevBuffer attn_vt;
+  PinnedUploader transfers{"qwen_image21_vae"};
   DevBuffer mu_dev;
   DevBuffer input_rgb;
 
@@ -549,30 +559,32 @@ void VaeEncoder::load(const Safetensors& st, cudaStream_t stream) {
   if (m.loaded_) throw std::runtime_error("qwen_image21: VAE encoder already loaded");
   validate_vae(st);
   m.stream_ = stream;
-  m.root_conv1 = load_conv(st, "conv1");
-  m.enc_conv1 = load_conv(st, "encoder.conv1");
+  VaeWeights weights{st, m.transfers, stream};
+  m.root_conv1 = weights.conv("conv1");
+  m.enc_conv1 = weights.conv("encoder.conv1");
   const int dims[6] = {96, 96, 192, 384, 768, 768};
   for (int i = 0; i < 5; ++i) {
     DownStage& s = m.down[i];
     s.in_dim = dims[i];
     s.out_dim = dims[i + 1];
     const std::string p = "encoder.downsamples." + std::to_string(i) + ".downsamples";
-    s.r[0] = load_resblock(st, p + ".0", s.in_dim, s.out_dim);
-    s.r[1] = load_resblock(st, p + ".1", s.out_dim, s.out_dim);
+    s.r[0] = weights.resblock(p + ".0", s.in_dim, s.out_dim);
+    s.r[1] = weights.resblock(p + ".1", s.out_dim, s.out_dim);
     s.has_resample = (i != 4);
     s.ft = (i >= 1 && i <= 3) ? 2 : 1;
     s.fs = s.has_resample ? 2 : 1;
-    if (s.has_resample) s.resample = load_conv(st, p + ".2.resample.1");
+    if (s.has_resample) s.resample = weights.conv(p + ".2.resample.1");
     s.group_size = s.in_dim * s.ft * s.fs * s.fs / s.out_dim;
     if (s.group_size * s.out_dim != s.in_dim * s.ft * s.fs * s.fs)
       throw std::runtime_error("qwen_image21 VAE encoder: invalid AvgDown group");
   }
-  m.mid[0] = load_resblock(st, "encoder.middle.0", 768, 768);
-  m.attn = load_attention(st, "encoder.middle.1", 768);
-  m.mid[1] = load_resblock(st, "encoder.middle.2", 768, 768);
-  m.head_norm = load_norm(st, "encoder.head.0.gamma", 768);
-  m.head_conv = load_conv(st, "encoder.head.2");
+  m.mid[0] = weights.resblock("encoder.middle.0", 768, 768);
+  m.attn = weights.attention("encoder.middle.1", 768);
+  m.mid[1] = weights.resblock("encoder.middle.2", 768, 768);
+  m.head_norm = weights.norm("encoder.head.0.gamma", 768);
+  m.head_conv = weights.conv("encoder.head.2");
   if (m.head_conv.co != 128) throw std::runtime_error("qwen_image21 VAE encoder: head channels mismatch");
+  gpu::sync_setup(stream);
   m.loaded_ = true;
 }
 
@@ -587,9 +599,7 @@ void VaeEncoder::encode_mu_f32(const float* rgb_nhwc_f32, int h, int w, std::vec
   const std::size_t pixels = std::size_t(h) * w;
   if (!m.input_rgb || m.input_rgb.bytes() < pixels * 3 * sizeof(float))
     m.input_rgb.allocate(pixels * 3 * sizeof(float), "VAE encoder input");
-  check_cuda(cudaMemcpyAsync(m.input_rgb.raw(), rgb_nhwc_f32, pixels * 3 * sizeof(float),
-                             cudaMemcpyHostToDevice, stream),
-             "VAE encoder input upload");
+  m.transfers.upload(m.input_rgb.raw(), rgb_nhwc_f32, pixels * 3 * sizeof(float), stream);
   FMap x = m.alloc_map(h, w, 4);
   vae_kern::encode_input_rgba_hwc(m.input_rgb.data<float>(), x.data.data<bf16>(), static_cast<int>(pixels),
                                   stream);
@@ -607,10 +617,7 @@ void VaeEncoder::encode_mu_f32(const float* rgb_nhwc_f32, int h, int w, std::vec
   vae_kern::extract_channels_chw_f32(root.data.data<bf16>(), m.mu_dev.data<float>(),
                                      static_cast<int>(out_pixels), 128, 64, stream);
   mu_chw_f32.resize(out_pixels * 64);
-  check_cuda(cudaMemcpyAsync(mu_chw_f32.data(), m.mu_dev.data<float>(), m.mu_dev.bytes(),
-                             cudaMemcpyDeviceToHost, stream),
-             "VAE encoder mu download");
-  check_cuda(cudaStreamSynchronize(stream), "VAE encode synchronize");
+  m.transfers.download(mu_chw_f32.data(), m.mu_dev.raw(), mu_chw_f32.size() * sizeof(float), stream);
 }
 
 }

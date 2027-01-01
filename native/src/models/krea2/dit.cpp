@@ -1,5 +1,9 @@
 #include "models/krea2/dit.h"
 
+#include "core/arena.h"
+#include "core/bump.h"
+#include "core/capacity.h"
+#include "core/pinned_uploader.h"
 #include "kernels/linear/linear.h"
 #include "models/krea2/checkpoint.h"
 #include "models/krea2/config.h"
@@ -24,17 +28,6 @@ void check_cuda(cudaError_t err, const char* what) {
   if (err != cudaSuccess) throw std::runtime_error(std::string("krea2 DiT: ") + what + ": " + cudaGetErrorString(err));
 }
 
-template <class T>
-void alloc_buf(T*& ptr, std::size_t count) {
-  check_cuda(cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)), "allocation");
-}
-
-template <class T>
-void free_buf(T*& ptr) noexcept {
-  if (ptr) cudaFree(ptr);
-  ptr = nullptr;
-}
-
 constexpr int D = k_dit_width;
 constexpr int FF = k_dit_ffn;
 constexpr int TW = k_text_width;
@@ -48,16 +41,10 @@ constexpr int k_layers = k_text_layers;
 
 struct Dit::Impl {
   struct CachedWeight {
-    void* host_codes_alloc = nullptr;
-    void* host_scales_alloc = nullptr;
-    bool host_codes_pinned = false;
-    bool host_scales_pinned = false;
-    std::int8_t* host_codes = nullptr;
-    float* host_scales = nullptr;
+    std::unique_ptr<Pinned> host_codes;
+    std::unique_ptr<Pinned> host_scales;
     std::int8_t* dev_codes = nullptr;
     float* dev_scales = nullptr;
-    std::size_t code_bytes = 0;
-    std::size_t scale_bytes = 0;
     int rows = 0;
     int cols = 0;
   };
@@ -66,23 +53,11 @@ struct Dit::Impl {
     const float* scales = nullptr;
   };
 
-  struct UploadStage {
-    void* host = nullptr;
-    bool pinned = false;
-    std::size_t cap = 0;
-    cudaEvent_t ev = nullptr;
-    bool pending = false;
-  };
-  static constexpr int k_stage_slots = 4;
-  std::array<UploadStage, k_stage_slots> upload_stages_{};
-  int upload_stage_next_ = 0;
-
+  PinnedUploader uploader{"krea2_dit_upload"};
   std::shared_ptr<const Safetensors> st;
-  std::vector<std::byte> host_scratch;
   std::unordered_map<std::string, CachedWeight> cache_;
   std::size_t resident_budget_ = 0;
-  void* resident_pool_ = nullptr;
-  std::size_t resident_pool_bytes_ = 0;
+  Arena resident_pool_;
   std::size_t resident_pool_used_ = 0;
   bool budget_initialized_ = false;
 
@@ -115,8 +90,7 @@ struct Dit::Impl {
   __nv_bfloat16* tmg = nullptr;
   __nv_bfloat16* tmu = nullptr;
   __nv_bfloat16* txtp = nullptr;
-  void* fusion_arena = nullptr;
-  bool fusion_aliased = false;
+  Arena scratch;
   __nv_bfloat16* txt_emb = nullptr;
   const void* text_taps_key = nullptr;
   int text_rows_cached = 0;
@@ -126,7 +100,8 @@ struct Dit::Impl {
   float* ncos = nullptr;
   float* nsin = nullptr;
 
-  std::unordered_map<std::string, void*> small_cache_;
+  std::unordered_map<std::string, std::size_t> small_offsets;
+  Arena small_weights;
 
   int cap_l = 0;
   int cap_lt = 0;
@@ -137,55 +112,15 @@ struct Dit::Impl {
 
   void release() noexcept {
     drop_resident();
-    if (codes) cudaFree(codes);
-    codes = nullptr;
-    if (qws) cudaFree(qws);
-    qws = nullptr;
-    free_buf(scales);
-    free_buf(scales_in);
-    free_buf(bias);
-    free_buf(x);
-    q = nullptr;
-    k = nullptr;
-    v = nullptr;
-    gate = nullptr;
-    free_buf(mlpg);
-
-    free_buf(temb);
-    free_buf(tbg);
-    free_buf(temod);
-    free_buf(modb);
-    free_buf(modf);
-    free_buf(emb);
-    free_buf(normw);
-    if (fusion_aliased) {
-      fusion_aliased = false;
-      tf = nullptr;
-      tfn = nullptr;
-      txtp = nullptr;
-      fusion_arena = nullptr;
-      twork = nullptr; tq = nullptr; tk = nullptr; tv = nullptr; tg = nullptr; tmg = nullptr; tmu = nullptr;
-    } else {
-      free_buf(tf);
-      free_buf(tfn);
-      if (fusion_arena) cudaFree(fusion_arena);
-      fusion_arena = nullptr;
-      twork = nullptr; tq = nullptr; tk = nullptr; tv = nullptr; tg = nullptr; tmg = nullptr; tmu = nullptr;
-      free_buf(txtp);
-    }
-    free_buf(txt_emb);
+    scratch.release();
     text_taps_key = nullptr;
     text_rows_cached = 0;
     text_cached = false;
-    free_buf(cos_tbl);
-    free_buf(sin_tbl);
-    free_buf(ncos);
-    free_buf(nsin);
     cap_l = 0;
     cap_lt = 0;
   }
 
-  void ensure(int L, int Lt) {
+  void prepare_scratch(int L, int Lt, cudaStream_t stream) {
     if (L <= cap_l && Lt <= cap_lt) return;
     release();
     const std::size_t l = static_cast<std::size_t>(L);
@@ -193,62 +128,55 @@ struct Dit::Impl {
     const std::size_t n = lt * k_layers;
     const std::size_t rows = std::max(l, n);
     constexpr std::size_t max_out = 6 * D;
-    check_cuda(cudaMalloc(&codes, max_out * D), "allocation");
-    check_cuda(cudaMalloc(&qws, linear::int8::coded_bytes(linear::Input::plain, static_cast<int>(rows), FF)),
-               "allocation");
-    alloc_buf(scales, max_out);
-    alloc_buf(scales_in, max_out);
-    alloc_buf(bias, max_out);
-    alloc_buf(x, l * D);
-    alloc_buf(mlpg, l * FF);
+    using bf16 = __nv_bfloat16;
+    const std::size_t coded_bytes = linear::int8::coded_bytes(linear::Input::plain, static_cast<int>(rows), FF);
+    const std::size_t fusion_work = std::max(4 * n * TA + n * TW, 2 * n * TFF);
+    const std::size_t fusion_elems = 2 * n * TW + fusion_work + lt * TW;
+    const auto layout = [&](Bump& b) {
+      codes = b.alloc(max_out * D);
+      qws = b.alloc(coded_bytes);
+      scales = b.alloc<float>(max_out);
+      scales_in = b.alloc<float>(max_out);
+      bias = b.alloc<float>(max_out);
+      x = b.alloc<bf16>(l * D);
+      mlpg = b.alloc<bf16>(std::max(l * FF, fusion_elems));
+      temb = b.alloc<bf16>(D);
+      tbg = b.alloc<bf16>(D);
+      temod = b.alloc<bf16>(6 * D);
+      modb = b.alloc<bf16>(6 * D);
+      modf = b.alloc<bf16>(2 * D);
+      emb = b.alloc<bf16>(k_timestep_dim);
+      normw = b.alloc<bf16>(D);
+      txt_emb = b.alloc<bf16>(lt * D);
+      cos_tbl = b.alloc<float>(rows * k_head_dim);
+      sin_tbl = b.alloc<float>(rows * k_head_dim);
+      ncos = b.alloc<float>(rows * k_head_dim);
+      nsin = b.alloc<float>(rows * k_head_dim);
+    };
+    Bump measure = Bump::measure();
+    layout(measure);
+    scratch.resize(measure.bytes());
+    Bump placed = Bump::over(scratch.at(0), scratch.capacity());
+    layout(placed);
+    static_assert(2 * H + 2 * KV <= FF, "attention scratch must fit inside the MLP buffer");
     gate = mlpg;
     q = mlpg + l * H;
     k = q + l * H;
     v = k + l * KV;
-    static_assert(2 * H + 2 * KV <= FF, "attention scratch must fit inside the MLP buffer");
-    alloc_buf(temb, D);
-    alloc_buf(tbg, D);
-    alloc_buf(temod, 6 * D);
-    alloc_buf(modb, 6 * D);
-    alloc_buf(modf, 2 * D);
-    alloc_buf(emb, k_timestep_dim);
-    alloc_buf(normw, D);
-    {
-      const std::size_t arena_elems = std::max(4 * n * TA + n * TW, 2 * n * TFF);
-      const std::size_t fusion_elems = 2 * n * TW + arena_elems + lt * TW;
-      __nv_bfloat16* base = mlpg;
-      if (fusion_elems <= l * FF) {
-        fusion_aliased = true;
-        tf = base;
-        tfn = tf + n * TW;
-        fusion_arena = static_cast<void*>(tfn + n * TW);
-        txtp = tfn + n * TW + arena_elems;
-      } else {
-        alloc_buf(tf, n * TW);
-        alloc_buf(tfn, n * TW);
-        check_cuda(cudaMalloc(&fusion_arena, arena_elems * sizeof(__nv_bfloat16)), "allocation");
-        alloc_buf(txtp, lt * TW);
-      }
-      auto* fb = static_cast<__nv_bfloat16*>(fusion_arena);
-      tq = fb;
-      tk = fb + n * TA;
-      tv = fb + 2 * n * TA;
-      tg = fb + 3 * n * TA;
-      twork = fb + 4 * n * TA;
-      tmg = fb;
-      tmu = fb + n * TFF;
-    }
-    alloc_buf(txt_emb, lt * D);
-    alloc_buf(cos_tbl, rows * k_head_dim);
-    alloc_buf(sin_tbl, rows * k_head_dim);
-    alloc_buf(ncos, rows * k_head_dim);
-    alloc_buf(nsin, rows * k_head_dim);
-    {
-      std::vector<float> tmp(rows * k_head_dim, 1.0f);
-      check_cuda(cudaMemcpy(ncos, tmp.data(), tmp.size() * sizeof(float), cudaMemcpyHostToDevice), "neutral cos");
-      std::fill(tmp.begin(), tmp.end(), 0.0f);
-      check_cuda(cudaMemcpy(nsin, tmp.data(), tmp.size() * sizeof(float), cudaMemcpyHostToDevice), "neutral sin");
-    }
+    tf = mlpg;
+    tfn = tf + n * TW;
+    auto* const fb = tfn + n * TW;
+    txtp = fb + fusion_work;
+    tq = fb;
+    tk = fb + n * TA;
+    tv = fb + 2 * n * TA;
+    tg = fb + 3 * n * TA;
+    twork = fb + 4 * n * TA;
+    tmg = fb;
+    tmu = fb + n * TFF;
+    const std::vector<float> ones(rows * k_head_dim, 1.0f);
+    uploader.upload(ncos, ones.data(), ones.size() * sizeof(float), stream);
+    check_cuda(cudaMemsetAsync(nsin, 0, ones.size() * sizeof(float), stream), "neutral sin");
     rope_l = 0;
     rope_lt = 0;
     rope_h = 0;
@@ -257,28 +185,8 @@ struct Dit::Impl {
     cap_lt = Lt;
   }
 
-  static void* alloc_host_buffer(std::size_t bytes, bool& pinned) {
-    if (bytes == 0) return nullptr;
-    void* p = nullptr;
-    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) == cudaSuccess) {
-      pinned = true;
-      return p;
-    }
-    cudaGetLastError();
-    pinned = false;
-    return new std::byte[bytes];
-  }
-
-  static void free_host_buffer(void* p, bool pinned) noexcept {
-    if (!p) return;
-    if (pinned) cudaFreeHost(p);
-    else delete[] static_cast<std::byte*>(p);
-  }
-
   void drop_resident() noexcept {
-    if (resident_pool_) cudaFree(resident_pool_);
-    resident_pool_ = nullptr;
-    resident_pool_bytes_ = 0;
+    resident_pool_.release();
     resident_pool_used_ = 0;
     for (auto& kv : cache_) {
       kv.second.dev_codes = nullptr;
@@ -289,27 +197,11 @@ struct Dit::Impl {
   }
 
   void release_cache() noexcept {
-    for (UploadStage& s : upload_stages_) {
-      if (s.pending && s.ev) cudaEventSynchronize(s.ev);
-      s.pending = false;
-      if (s.ev) cudaEventDestroy(s.ev);
-      s.ev = nullptr;
-      free_host_buffer(s.host, s.pinned);
-      s.host = nullptr;
-      s.pinned = false;
-      s.cap = 0;
-    }
-    for (auto& kv : cache_) {
-      CachedWeight& e = kv.second;
-      free_host_buffer(e.host_codes_alloc, e.host_codes_pinned);
-      free_host_buffer(e.host_scales_alloc, e.host_scales_pinned);
-    }
+    uploader.release_staging();
     cache_.clear();
-    for (auto& kv : small_cache_) cudaFree(kv.second);
-    small_cache_.clear();
-    if (resident_pool_) cudaFree(resident_pool_);
-    resident_pool_ = nullptr;
-    resident_pool_bytes_ = 0;
+    small_offsets.clear();
+    small_weights.release();
+    resident_pool_.release();
     resident_pool_used_ = 0;
     resident_budget_ = 0;
     budget_initialized_ = false;
@@ -318,42 +210,60 @@ struct Dit::Impl {
   void ensure_budget() {
     if (budget_initialized_) return;
     budget_initialized_ = true;
-    std::size_t free_bytes = 0, total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
-      const std::size_t kReserve = std::max<std::size_t>(std::size_t(1024) << 20, total_bytes / 10);
-      resident_budget_ = free_bytes > kReserve ? free_bytes - kReserve : 0;
+    if (const auto info = cuda::try_device_vram_info()) {
+      const std::size_t reserve = std::max<std::size_t>(std::size_t(1024) << 20, info->total_bytes / 10);
+      resident_budget_ = info->free_bytes > reserve ? info->free_bytes - reserve : 0;
       std::size_t want = resident_budget_;
       for (int attempt = 0; attempt < 8 && want >= (std::size_t(256) << 20); ++attempt) {
-        void* pool = nullptr;
-        if (cudaMalloc(&pool, want) == cudaSuccess) {
-          resident_pool_ = pool;
-          resident_pool_bytes_ = want;
+        if (resident_pool_.try_resize(want)) {
           resident_pool_used_ = 0;
           break;
         }
-        cudaGetLastError();
         want = want > (std::size_t(512) << 20) ? want - (std::size_t(512) << 20) : 0;
       }
-      resident_budget_ = resident_pool_bytes_;
+      resident_budget_ = resident_pool_.capacity();
     } else {
-      cudaGetLastError();
       resident_budget_ = 0;
     }
   }
 
   bool try_alloc_resident(CachedWeight& e, std::size_t code_bytes, std::size_t scale_bytes) {
     ensure_budget();
-    if (!resident_pool_ || code_bytes + scale_bytes > resident_budget_) return false;
+    if (code_bytes + scale_bytes > resident_budget_) return false;
     constexpr std::size_t kAlign = 256;
     const std::size_t off = (resident_pool_used_ + kAlign - 1) & ~(kAlign - 1);
     const std::size_t soff = (off + code_bytes + kAlign - 1) & ~(kAlign - 1);
     const std::size_t end = soff + scale_bytes;
-    if (end > resident_pool_bytes_) return false;
-    e.dev_codes = reinterpret_cast<std::int8_t*>(static_cast<std::byte*>(resident_pool_) + off);
-    e.dev_scales = reinterpret_cast<float*>(static_cast<std::byte*>(resident_pool_) + soff);
+    if (end > resident_pool_.capacity()) return false;
+    e.dev_codes = reinterpret_cast<std::int8_t*>(resident_pool_.at(off));
+    e.dev_scales = reinterpret_cast<float*>(resident_pool_.at(soff));
     resident_pool_used_ = end;
-    resident_budget_ = resident_pool_bytes_ - resident_pool_used_;
+    resident_budget_ = resident_pool_.capacity() - resident_pool_used_;
     return true;
+  }
+
+  std::unique_ptr<Pinned> allocate_host_weight(std::size_t bytes) {
+    const auto available = os::host_mem_info().effective_available_bytes();
+    const auto headroom = os::host_pin_headroom_bytes();
+    if (available > headroom && bytes <= available - headroom)
+      return std::make_unique<Pinned>(bytes, headroom, "krea2_weight_pageable");
+    return Pinned::unpinned(bytes);
+  }
+
+  void upload_rotated(void* dst, const Pinned& src, std::size_t bytes, cudaStream_t stream) {
+    if (src.is_pinned()) {
+      check_cuda(cudaMemcpyAsync(dst, src.data(), bytes, cudaMemcpyHostToDevice, stream), "cache upload");
+    } else {
+      uploader.upload(dst, src.data(), bytes, stream);
+    }
+  }
+
+  void download_rotated(Pinned& dst, const void* src, std::size_t bytes, cudaStream_t stream) {
+    if (dst.is_pinned()) {
+      check_cuda(cudaMemcpyAsync(dst.data(), src, bytes, cudaMemcpyDeviceToHost, stream), "cache download");
+    } else {
+      uploader.download(dst.data(), src, bytes, stream);
+    }
   }
 
   WeightPointers prepare_weight(std::string_view base, const TensorView& wv, const TensorView& sv, int out_rows,
@@ -370,23 +280,19 @@ struct Dit::Impl {
       if (!e.host_codes) {
         cache_.erase(it);
       } else {
-        check_cuda(cudaMemcpyAsync(codes, e.host_codes, code_bytes, cudaMemcpyHostToDevice, stream), "weight upload");
-        check_cuda(cudaMemcpyAsync(scales, e.host_scales, scale_bytes, cudaMemcpyHostToDevice, stream),
-                   "scale upload");
+        upload_rotated(codes, *e.host_codes, code_bytes, stream);
+        upload_rotated(scales, *e.host_scales, scale_bytes, stream);
         return {static_cast<const std::int8_t*>(codes), scales};
       }
     }
-    CachedWeight e;
+    CachedWeight& e = cache_.try_emplace(key).first->second;
     e.rows = out_rows;
     e.cols = cols;
-    e.code_bytes = code_bytes;
-    e.scale_bytes = scale_bytes;
     const bool resident = try_alloc_resident(e, code_bytes, scale_bytes);
     if (!resident) {
-      e.host_codes_alloc = alloc_host_buffer(code_bytes, e.host_codes_pinned);
-      e.host_scales_alloc = alloc_host_buffer(scale_bytes, e.host_scales_pinned);
-      e.host_codes = static_cast<std::int8_t*>(e.host_codes_alloc);
-      e.host_scales = static_cast<float*>(e.host_scales_alloc);
+      auto host_codes = allocate_host_weight(code_bytes);
+      e.host_scales = allocate_host_weight(scale_bytes);
+      e.host_codes = std::move(host_codes);
     }
     upload_async(wv, codes, stream);
     upload_async(sv, scales_in, stream);
@@ -398,20 +304,10 @@ struct Dit::Impl {
     } else {
       kern::rotate_requant_weight(static_cast<const std::int8_t*>(codes), scales_in,
                                   static_cast<std::int8_t*>(codes), scales, out_rows, cols, stream);
-      if (e.host_codes_pinned && e.host_scales_pinned) {
-        check_cuda(cudaMemcpyAsync(e.host_codes, codes, code_bytes, cudaMemcpyDeviceToHost, stream),
-                   "cache codes download");
-        check_cuda(cudaMemcpyAsync(e.host_scales, scales, scale_bytes, cudaMemcpyDeviceToHost, stream),
-                   "cache scales download");
-      } else {
-        check_cuda(cudaStreamSynchronize(stream), "cache sync");
-        check_cuda(cudaMemcpy(e.host_codes, codes, code_bytes, cudaMemcpyDeviceToHost), "cache codes download");
-        check_cuda(cudaMemcpy(e.host_scales, scales, scale_bytes, cudaMemcpyDeviceToHost),
-                   "cache scales download");
-      }
+      download_rotated(*e.host_codes, codes, code_bytes, stream);
+      download_rotated(*e.host_scales, scales, scale_bytes, stream);
       out = {static_cast<const std::int8_t*>(codes), scales};
     }
-    cache_.emplace(std::move(key), e);
     return out;
   }
 
@@ -433,24 +329,19 @@ struct Dit::Impl {
       if (!e.host_codes) {
         cache_.erase(it);
       } else {
-        check_cuda(cudaMemcpyAsync(codes, e.host_codes, code_bytes, cudaMemcpyHostToDevice, stream),
-                   "weight upload");
-        check_cuda(cudaMemcpyAsync(scales, e.host_scales, scale_bytes, cudaMemcpyHostToDevice, stream),
-                   "scale upload");
+        upload_rotated(codes, *e.host_codes, code_bytes, stream);
+        upload_rotated(scales, *e.host_scales, scale_bytes, stream);
         return {static_cast<const std::int8_t*>(codes), scales};
       }
     }
-    CachedWeight e;
+    CachedWeight& e = cache_.try_emplace(key).first->second;
     e.rows = out_rows;
     e.cols = cols;
-    e.code_bytes = code_bytes;
-    e.scale_bytes = scale_bytes;
     const bool resident = try_alloc_resident(e, code_bytes, scale_bytes);
     if (!resident) {
-      e.host_codes_alloc = alloc_host_buffer(code_bytes, e.host_codes_pinned);
-      e.host_scales_alloc = alloc_host_buffer(scale_bytes, e.host_scales_pinned);
-      e.host_codes = static_cast<std::int8_t*>(e.host_codes_alloc);
-      e.host_scales = static_cast<float*>(e.host_scales_alloc);
+      auto host_codes = allocate_host_weight(code_bytes);
+      e.host_scales = allocate_host_weight(scale_bytes);
+      e.host_codes = std::move(host_codes);
     }
     WeightPointers out{};
     if (resident) {
@@ -473,20 +364,10 @@ struct Dit::Impl {
       kern::rotate_requant_weight(static_cast<const std::int8_t*>(codes) + half_codes, scales_in + out_rows,
                                   static_cast<std::int8_t*>(codes) + half_codes, scales + out_rows, out_rows, cols,
                                   stream);
-      if (e.host_codes_pinned && e.host_scales_pinned) {
-        check_cuda(cudaMemcpyAsync(e.host_codes, codes, code_bytes, cudaMemcpyDeviceToHost, stream),
-                   "cache codes download");
-        check_cuda(cudaMemcpyAsync(e.host_scales, scales, scale_bytes, cudaMemcpyDeviceToHost, stream),
-                   "cache scales download");
-      } else {
-        check_cuda(cudaStreamSynchronize(stream), "cache sync");
-        check_cuda(cudaMemcpy(e.host_codes, codes, code_bytes, cudaMemcpyDeviceToHost), "cache codes download");
-        check_cuda(cudaMemcpy(e.host_scales, scales, scale_bytes, cudaMemcpyDeviceToHost),
-                   "cache scales download");
-      }
+      download_rotated(*e.host_codes, codes, code_bytes, stream);
+      download_rotated(*e.host_scales, scales, scale_bytes, stream);
       out = {static_cast<const std::int8_t*>(codes), scales};
     }
-    cache_.emplace(std::move(key), e);
     return out;
   }
 
@@ -515,77 +396,29 @@ struct Dit::Impl {
     linear::int8::multiply_swiglu(coded, w, yout, stream);
   }
 
-  void* acquire_stage(std::size_t bytes, UploadStage*& out) {
-    UploadStage& s = upload_stages_[upload_stage_next_];
-    upload_stage_next_ = (upload_stage_next_ + 1) % k_stage_slots;
-    if (s.pending) {
-      check_cuda(cudaEventSynchronize(s.ev), "stage sync");
-      s.pending = false;
-    }
-    if (s.cap < bytes) {
-      const std::size_t want = std::max(bytes, std::size_t(16) << 20);
-      if (s.host) free_host_buffer(s.host, s.pinned);
-      s.host = alloc_host_buffer(want, s.pinned);
-      s.cap = want;
-    }
-    if (!s.ev) check_cuda(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming), "stage event");
-    out = &s;
-    return s.host;
-  }
-
   void upload_async(const TensorView& view, void* dst, cudaStream_t stream) {
-    if (view.bytes == 0) return;
-    const ByteSource src = st->slice(view);
-    if (view.bytes < (std::size_t(1) << 20)) {
-      if (const std::byte* p = src.ptr()) {
-        check_cuda(cudaMemcpyAsync(dst, p, view.bytes, cudaMemcpyHostToDevice, stream), "async upload");
-        return;
-      }
-    }
-    UploadStage* s = nullptr;
-    void* stage = acquire_stage(view.bytes, s);
-    if (src.file) {
-      src.file->read_cached(src.offset_bytes, stage, view.bytes);
-    } else if (const std::byte* p = src.ptr()) {
-      std::memcpy(stage, p, view.bytes);
-    } else {
-      upload(view, dst, stream);
-      return;
-    }
-    check_cuda(cudaMemcpyAsync(dst, stage, view.bytes, cudaMemcpyHostToDevice, stream), "staged upload");
-    check_cuda(cudaEventRecord(s->ev, stream), "stage record");
-    s->pending = true;
+    uploader.upload(dst, st->slice(view), stream);
   }
 
-  void upload(const TensorView& view, void* dst, cudaStream_t stream) {
-    if (view.bytes == 0) return;
-    const ByteSource src = st->slice(view);
-    if (const std::byte* p = src.ptr()) {
-      const cudaError_t e = cudaMemcpy(dst, p, view.bytes, cudaMemcpyHostToDevice);
-      if (e != cudaSuccess)
-        throw std::runtime_error(std::string("krea2 DiT: upload failed bytes=") + std::to_string(view.bytes) +
-                                 " src=" + std::to_string(reinterpret_cast<std::uintptr_t>(p)) +
-                                 " dst=" + std::to_string(reinterpret_cast<std::uintptr_t>(dst)) + " " +
-                                 cudaGetErrorString(e));
-      return;
+  void prepare_small_weights(cudaStream_t stream) {
+    if (small_weights.capacity()) return;
+    Bump measure = Bump::measure();
+    std::unordered_map<std::string, std::size_t> offsets;
+    for (const auto& entry : dit_expected()) {
+      if (entry.desc.dtype != Dtype::bf16) continue;
+      const auto at = measure.bytes();
+      measure.alloc(st->at(entry.name).bytes);
+      offsets.emplace(entry.name, at);
     }
-    host_scratch.resize(view.bytes);
-    src.file->read_cached(src.offset_bytes, host_scratch.data(), view.bytes);
-    check_cuda(cudaMemcpy(dst, host_scratch.data(), view.bytes, cudaMemcpyHostToDevice), "upload");
+    Arena storage;
+    storage.resize(measure.bytes());
+    for (const auto& [name, offset] : offsets) upload_async(st->at(name), storage.at(offset), stream);
+    small_weights = std::move(storage);
+    small_offsets = std::move(offsets);
   }
 
-  void upload_key(std::string_view key, void* dst, cudaStream_t stream) { upload(st->at(key), dst, stream); }
-
-  const __nv_bfloat16* small_key(std::string_view key, cudaStream_t stream) {
-    const std::string k(key);
-    auto it = small_cache_.find(k);
-    if (it != small_cache_.end()) return static_cast<const __nv_bfloat16*>(it->second);
-    const TensorView& v = st->at(k);
-    void* dev = nullptr;
-    check_cuda(cudaMalloc(&dev, std::max<std::size_t>(v.bytes, 1)), "small key alloc");
-    upload_async(v, dev, stream);
-    small_cache_.emplace(k, dev);
-    return static_cast<const __nv_bfloat16*>(dev);
+  const __nv_bfloat16* small_key(const std::string& key) const {
+    return reinterpret_cast<const __nv_bfloat16*>(small_weights.at(small_offsets.at(key)));
   }
 
   void linear_apply(std::string_view base, const linear::Coded& coded, __nv_bfloat16* yout, int out_rows, int cols,
@@ -645,17 +478,17 @@ struct Dit::Impl {
   }
 
   void text_block(__nv_bfloat16* h, int rows, int batch, int seq, const std::string& p, cudaStream_t stream) {
-    kern::modulate_norm(h, small_key(p + ".prenorm.scale", stream), nullptr, nullptr, tfn, rows, TW, k_rms_eps, stream);
+    kern::modulate_norm(h, small_key(p + ".prenorm.scale"), nullptr, nullptr, tfn, rows, TW, k_rms_eps, stream);
     linear_to(p + ".attn.wq", tfn, tq, rows, TA, TW, false, stream);
     linear_to(p + ".attn.wk", tfn, tk, rows, TA, TW, false, stream);
     linear_to(p + ".attn.wv", tfn, tv, rows, TA, TW, false, stream);
     linear_to(p + ".attn.gate", tfn, tg, rows, TA, TW, false, stream);
-    kern::qk_norm_rope(tq, small_key(p + ".attn.qknorm.qnorm.scale", stream), ncos, nsin, rows, k_text_heads, k_head_dim, stream);
-    kern::qk_norm_rope(tk, small_key(p + ".attn.qknorm.knorm.scale", stream), ncos, nsin, rows, k_text_heads, k_head_dim, stream);
+    kern::qk_norm_rope(tq, small_key(p + ".attn.qknorm.qnorm.scale"), ncos, nsin, rows, k_text_heads, k_head_dim, stream);
+    kern::qk_norm_rope(tk, small_key(p + ".attn.qknorm.knorm.scale"), ncos, nsin, rows, k_text_heads, k_head_dim, stream);
     kern::attention(tq, tk, tv, tfn, batch, seq, k_text_heads, k_text_heads, k_head_dim, tg, false, stream);
     linear_to(p + ".attn.wo", tfn, twork, rows, TW, TA, false, stream);
     kern::residual_add(h, twork, std::size_t(rows) * TW, stream);
-    kern::modulate_norm(h, small_key(p + ".postnorm.scale", stream), nullptr, nullptr, tfn, rows, TW, k_rms_eps, stream);
+    kern::modulate_norm(h, small_key(p + ".postnorm.scale"), nullptr, nullptr, tfn, rows, TW, k_rms_eps, stream);
     linear_to(p + ".mlp.gate", tfn, tmg, rows, TFF, TW, false, stream);
     linear_to(p + ".mlp.up", tfn, tmu, rows, TFF, TW, false, stream);
     kern::silu_mul(tmg, tmu, tmg, std::size_t(rows) * TFF, stream);
@@ -672,22 +505,22 @@ struct Dit::Impl {
 
   void block(int bi, int L, cudaStream_t stream) {
     const std::string p = "model.diffusion_model.blocks." + std::to_string(bi);
-    const __nv_bfloat16* modlin = small_key(p + ".mod.lin", stream);
+    const __nv_bfloat16* modlin = small_key(p + ".mod.lin");
     kern::add_tensors(temod, modlin, modb, std::size_t(6) * D, stream);
-    const __nv_bfloat16* prenorm = small_key(p + ".prenorm.scale", stream);
+    const __nv_bfloat16* prenorm = small_key(p + ".prenorm.scale");
     const linear::Coded qkv = modulate_norm_quantize(x, prenorm, modb, modb + D, L, stream);
     linear_apply(p + ".attn.wq", qkv, q, H, D, false, stream);
     linear_apply(p + ".attn.wk", qkv, k, KV, D, false, stream);
     linear_apply(p + ".attn.wv", qkv, v, KV, D, false, stream);
     linear_apply(p + ".attn.gate", qkv, gate, H, D, false, stream);
-    kern::qk_norm_rope(q, small_key(p + ".attn.qknorm.qnorm.scale", stream), cos_tbl, sin_tbl, L, k_dit_heads,
+    kern::qk_norm_rope(q, small_key(p + ".attn.qknorm.qnorm.scale"), cos_tbl, sin_tbl, L, k_dit_heads,
                        k_head_dim, stream);
-    kern::qk_norm_rope(k, small_key(p + ".attn.qknorm.knorm.scale", stream), cos_tbl, sin_tbl, L, k_dit_kv_heads,
+    kern::qk_norm_rope(k, small_key(p + ".attn.qknorm.knorm.scale"), cos_tbl, sin_tbl, L, k_dit_kv_heads,
                        k_head_dim, stream);
     kern::attention(q, k, v, q, 1, L, k_dit_heads, k_dit_kv_heads, k_head_dim, gate, false, stream);
     linear_to(p + ".attn.wo", q, q, L, D, D, false, stream);
     kern::gated_residual_add(x, q, modb + 2 * D, L, D, stream);
-    const __nv_bfloat16* postnorm = small_key(p + ".postnorm.scale", stream);
+    const __nv_bfloat16* postnorm = small_key(p + ".postnorm.scale");
     const linear::Coded mlp = modulate_norm_quantize(x, postnorm, modb + 3 * D, modb + 4 * D, L, stream);
     swiglu_apply(p + ".mlp.gate", p + ".mlp.up", mlp, mlpg, FF, D, stream);
     linear_to(p + ".mlp.down", mlpg, q, L, D, FF, false, stream);
@@ -723,7 +556,8 @@ void Dit::forward(const __nv_bfloat16* text_taps, int text_rows, const __nv_bflo
   const int Li = grid_h * grid_w;
   const int L = Lt + Li;
   const int N = Lt * k_layers;
-  d.ensure(L, Lt);
+  d.prepare_scratch(L, Lt, stream);
+  d.prepare_small_weights(stream);
 
   if (d.rope_l != L || d.rope_lt != Lt || d.rope_h != grid_h || d.rope_w != grid_w) {
     std::vector<float> host(static_cast<std::size_t>(L) * k_head_dim, 0.0f);
@@ -746,7 +580,7 @@ void Dit::forward(const __nv_bfloat16* text_taps, int text_rows, const __nv_bflo
         off += dim / 2;
       }
     }
-    check_cuda(cudaMemcpy(d.cos_tbl, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice), "rope cos");
+    d.uploader.upload(d.cos_tbl, host.data(), host.size() * sizeof(float), stream);
     std::fill(host.begin(), host.end(), 0.0f);
     for (int r = 0; r < L; ++r) {
       int pos[3] = {0, 0, 0};
@@ -766,7 +600,7 @@ void Dit::forward(const __nv_bfloat16* text_taps, int text_rows, const __nv_bflo
         off += dim / 2;
       }
     }
-    check_cuda(cudaMemcpy(d.sin_tbl, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice), "rope sin");
+    d.uploader.upload(d.sin_tbl, host.data(), host.size() * sizeof(float), stream);
     d.rope_l = L;
     d.rope_lt = Lt;
     d.rope_h = grid_h;
@@ -782,8 +616,7 @@ void Dit::forward(const __nv_bfloat16* text_taps, int text_rows, const __nv_bflo
       emb_host[static_cast<std::size_t>(j)] = __float2bfloat16(static_cast<float>(std::cos(arg)));
       emb_host[static_cast<std::size_t>(half + j)] = __float2bfloat16(static_cast<float>(std::sin(arg)));
     }
-    check_cuda(cudaMemcpy(d.emb, emb_host.data(), emb_host.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice),
-               "time embedding");
+    d.uploader.upload(d.emb, emb_host.data(), emb_host.size() * sizeof(__nv_bfloat16), stream);
   }
 
   if (!d.text_cached || d.text_taps_key != static_cast<const void*>(text_taps) || d.text_rows_cached != Lt) {
@@ -796,14 +629,14 @@ void Dit::forward(const __nv_bfloat16* text_taps, int text_rows, const __nv_bflo
       const TensorView& pw = d.st->at("model.diffusion_model.txtfusion.projector.weight");
       if (pw.dtype != Dtype::i8 || pw.bytes != std::size_t(k_layers))
         throw std::runtime_error("krea2 DiT: incompatible projector weight");
-      d.upload(pw, d.codes, stream);
+      d.upload_async(pw, d.codes, stream);
       const float pscale = static_cast<float>(read_scalar_f64(*d.st, "model.diffusion_model.txtfusion.projector.weight_scale"));
       kern::project_layers(d.tf, static_cast<const std::int8_t*>(d.codes), pscale, d.txtp, Lt, TW, k_layers, stream);
     }
     for (int i = 0; i < k_fusion_refiner; ++i)
       d.text_block(d.txtp, Lt, 1, Lt, "model.diffusion_model.txtfusion.refiner_blocks." + std::to_string(i), stream);
 
-    const __nv_bfloat16* txtmlp_norm = d.small_key("model.diffusion_model.txtmlp.0.scale", stream);
+    const __nv_bfloat16* txtmlp_norm = d.small_key("model.diffusion_model.txtmlp.0.scale");
     kern::modulate_norm(d.txtp, txtmlp_norm, nullptr, nullptr, d.tfn, Lt, TW, k_rms_eps, stream);
     d.linear_to("model.diffusion_model.txtmlp.1", d.tfn, d.x, Lt, D, TW, true, stream);
     kern::gelu_tanh_inplace(d.x, std::size_t(Lt) * D, stream);
@@ -827,9 +660,9 @@ void Dit::forward(const __nv_bfloat16* text_taps, int text_rows, const __nv_bflo
     d.block(i, L, stream);
   }
 
-  const __nv_bfloat16* last_modlin = d.small_key("model.diffusion_model.last.modulation.lin", stream);
+  const __nv_bfloat16* last_modlin = d.small_key("model.diffusion_model.last.modulation.lin");
   kern::add_modulation(d.temb, last_modlin, d.modf, 2, D, stream);
-  const __nv_bfloat16* last_norm = d.small_key("model.diffusion_model.last.norm.scale", stream);
+  const __nv_bfloat16* last_norm = d.small_key("model.diffusion_model.last.norm.scale");
   kern::modulate_norm(d.x + std::size_t(Lt) * D, last_norm, d.modf, d.modf + D, d.mlpg, Li, D, k_rms_eps, stream);
   d.linear_to("model.diffusion_model.last.linear", d.mlpg, velocity, Li, k_patch_size * k_patch_size * k_latent_channels, D,
               true, stream);

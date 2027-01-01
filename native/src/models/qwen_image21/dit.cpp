@@ -1,5 +1,7 @@
 #include "models/qwen_image21/dit.h"
 
+#include "core/capacity.h"
+#include "core/pinned_uploader.h"
 #include "kernels/linear/linear.h"
 #include "models/qwen_image21/checkpoint.h"
 #include "models/qwen_image21/config.h"
@@ -64,6 +66,7 @@ struct Dit::Impl {
   int scratch_tokens_ = 0;
   DevBuffer x_, y_, q_, k_, v_, attn_, proj_, up_, situ_, ffn_, embed_, coded_, ref_;
   DevBuffer tfeat_, time0_, temb_, mod_in_, mods_, scale_;
+  PinnedUploader transfers{"qwen_image21_dit"};
 
   bf16* load_bf16(const Safetensors& st, const std::string& name, cudaStream_t stream) {
     const TensorView& v = st.at(name);
@@ -130,9 +133,9 @@ void Dit::load(const Safetensors& st, cudaStream_t stream) {
     if (name.ends_with(".comfy_quant")) continue;
     payload += align_up(st.at(name).bytes, 256);
   }
-  std::size_t free_bytes = 0, total_bytes = 0;
-  check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "query free memory");
-  if (payload + (std::size_t(768) << 20) > free_bytes) {
+  constexpr std::size_t reserve = std::size_t(1024) << 20;
+  const std::size_t free_bytes = cuda::device_vram_info().free_bytes;
+  if (free_bytes < reserve || payload > free_bytes - reserve) {
     throw std::runtime_error("qwen_image21: not enough free VRAM for DiT weights (" +
                              std::to_string(payload >> 20) + " MiB needed, " + std::to_string(free_bytes >> 20) +
                              " MiB free)");
@@ -191,12 +194,8 @@ void Dit::prepare(const bf16* context, int n_text, int h, int w, PreparedContext
   const std::size_t rope_elems = static_cast<std::size_t>(out.tokens) * (k_head_dim / 2);
   out.cos_.allocate(rope_elems * sizeof(float), "prepared cos");
   out.sin_.allocate(rope_elems * sizeof(float), "prepared sin");
-  check_cuda(cudaMemcpyAsync(out.cos_.data<float>(), cos_f.data(), rope_elems * sizeof(float),
-                             cudaMemcpyHostToDevice, stream),
-             "cos upload");
-  check_cuda(cudaMemcpyAsync(out.sin_.data<float>(), sin_f.data(), rope_elems * sizeof(float),
-                             cudaMemcpyHostToDevice, stream),
-             "sin upload");
+  m.transfers.upload(out.cos_.raw(), cos_f.data(), rope_elems * sizeof(float), stream);
+  m.transfers.upload(out.sin_.raw(), sin_f.data(), rope_elems * sizeof(float), stream);
 
   out.text_.allocate(static_cast<std::size_t>(n_text) * k_dit_width * sizeof(bf16), "prepared text");
   bf16* const x = m.x_.data<bf16>();
@@ -333,12 +332,8 @@ void Dit::prepare_edit(const bf16* context, int n_text, std::span<const RefLaten
   const std::size_t rope_elems = static_cast<std::size_t>(out.tokens) * (k_head_dim / 2);
   out.cos_.allocate(rope_elems * sizeof(float), "prepared cos");
   out.sin_.allocate(rope_elems * sizeof(float), "prepared sin");
-  check_cuda(cudaMemcpyAsync(out.cos_.data<float>(), cos_f.data(), rope_elems * sizeof(float),
-                             cudaMemcpyHostToDevice, stream),
-             "cos upload");
-  check_cuda(cudaMemcpyAsync(out.sin_.data<float>(), sin_f.data(), rope_elems * sizeof(float),
-                             cudaMemcpyHostToDevice, stream),
-             "sin upload");
+  m.transfers.upload(out.cos_.raw(), cos_f.data(), rope_elems * sizeof(float), stream);
+  m.transfers.upload(out.sin_.raw(), sin_f.data(), rope_elems * sizeof(float), stream);
 
   out.text_.allocate(static_cast<std::size_t>(dst_row) * k_dit_width * sizeof(bf16), "prepared edit prefix");
   bf16* const x = m.x_.data<bf16>();
@@ -384,8 +379,6 @@ void Dit::predict(const float* latent_norm_f32, double sigma, const PreparedCont
   const int image_tokens = prep.image_tokens;
   const int tokens = prep.tokens;
 
-  // Time embedding: reference rounds sigma*1000 and sigma to BF16 and builds
-  // two rows [sampled_t, 0].
   const float sigma_f = static_cast<float>(sigma);
   const float tb = flux_sigma_to_timestep(sigma_f);
   const std::vector<float> emb0 = flux_timestep_embedding(tb, k_timestep_dim);
@@ -396,9 +389,7 @@ void Dit::predict(const float* latent_norm_f32, double sigma, const PreparedCont
     embed_b[static_cast<std::size_t>(k_timestep_dim + i)] =
         __float2bfloat16(emb1[static_cast<std::size_t>(i)]);
   }
-  check_cuda(cudaMemcpyAsync(m.tfeat_.data<bf16>(), embed_b.data(), embed_b.size() * sizeof(bf16),
-                             cudaMemcpyHostToDevice, stream),
-             "time embedding upload");
+  m.transfers.upload(m.tfeat_.raw(), embed_b.data(), embed_b.size() * sizeof(bf16), stream);
 
   bf16* const time0 = m.time0_.data<bf16>();
   bf16* const temb = m.temb_.data<bf16>();

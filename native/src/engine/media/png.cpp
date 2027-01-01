@@ -1,6 +1,7 @@
 #include "engine/media.h"
 #include "engine/media/internal.h"
 
+#include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
 
@@ -241,22 +242,32 @@ struct StripeEncoded {
   std::size_t raw_bytes = 0;
 };
 
-StripeEncoded encode_png_stripe(const std::uint8_t* rgb, int width, int y0, int y1) {
-  const std::size_t row_bytes = std::size_t(width) * 3;
-  const std::size_t scan_bytes = 1 + row_bytes;
+StripeEncoded encode_png_stripe(const std::uint8_t* rgb, int width, int y0, int y1,
+                                std::span<const std::uint8_t> straight_alpha) {
+  const std::size_t channels = straight_alpha.empty() ? 3 : 4;
+  const std::size_t row_bytes = checked::mul(width, channels);
+  const std::size_t scan_bytes = checked::add(1, row_bytes);
   const std::size_t rows = std::size_t(y1 - y0);
-  const std::size_t total_raw = rows * scan_bytes;
+  const std::size_t total_raw = checked::mul(rows, scan_bytes);
   std::vector<std::uint8_t> filt(total_raw);
   std::uint32_t adler = 1;
   for (std::size_t r = 0; r < rows; ++r) {
-    const std::uint8_t* src = rgb + std::size_t(y0 + int(r)) * row_bytes;
+    const std::size_t row_pixel = std::size_t(y0 + int(r)) * std::size_t(width);
+    const std::uint8_t* src = rgb + row_pixel * 3;
     std::uint8_t* dst = filt.data() + r * scan_bytes;
     dst[0] = 1;
-    dst[1] = src[0];
-    dst[2] = src[1];
-    dst[3] = src[2];
-    for (std::size_t x = 3; x < row_bytes; ++x)
-      dst[1 + x] = static_cast<std::uint8_t>(src[x] - src[x - 3]);
+    for (int x = 0; x < width; ++x) {
+      const std::size_t source_pixel = std::size_t(x) * 3;
+      const std::size_t dest_pixel = 1 + std::size_t(x) * channels;
+      for (std::size_t c = 0; c < 3; ++c)
+        dst[dest_pixel + c] = static_cast<std::uint8_t>(src[source_pixel + c] -
+                                                       (x == 0 ? 0 : src[source_pixel + c - 3]));
+      if (!straight_alpha.empty()) {
+        const std::size_t alpha_pixel = row_pixel + std::size_t(x);
+        dst[dest_pixel + 3] = static_cast<std::uint8_t>(straight_alpha[alpha_pixel] -
+                                                      (x == 0 ? 0 : straight_alpha[alpha_pixel - 1]));
+      }
+    }
     adler = adler32_update(adler, dst, scan_bytes);
   }
 
@@ -344,43 +355,60 @@ std::uint32_t read_be32(const std::uint8_t* p) noexcept {
 
 }
 
-std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height, std::string_view metadata_json) {
+int media_detail::png_stripe_begin(int height, int stripes, int index) {
+  if (height <= 0 || stripes <= 0 || stripes > height || index < 0 || index > stripes)
+    fail_png("encode_png: invalid stripe partition");
+  return static_cast<int>(checked::mul(height, index) / std::size_t(stripes));
+}
+
+std::vector<std::uint8_t> media_detail::encode_png(const std::uint8_t* rgb, int width, int height,
+                                                 std::string_view metadata_json,
+                                                 std::span<const std::uint8_t> straight_alpha, int stripes) {
   if (!rgb || width <= 0 || height <= 0) fail_png("encode_png: invalid RGB frame dimensions");
-  const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
-  const int hw = std::max(1, int(std::thread::hardware_concurrency()));
-  const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
+  const std::size_t pixels = checked::mul(width, height);
+  if (!straight_alpha.empty() && (!straight_alpha.data() || straight_alpha.size() != pixels))
+    fail_png("encode_png: alpha plane size must equal width * height");
+  if (metadata_json.size() > 0x7FFFFFFFu - 5u) fail_png("PNG tEXt metadata exceeds 2 GiB chunk limit");
+  const std::size_t channels = straight_alpha.empty() ? 3 : 4;
+  const std::size_t raw_bytes = checked::mul(height, checked::add(1, checked::mul(width, channels)));
+  if (stripes == 0) {
+    const int hw = static_cast<int>(std::min(8u, std::max(1u, std::thread::hardware_concurrency())));
+    stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min(hw, height) : 1;
+  }
+  (void)png_stripe_begin(height, stripes, 0);
   std::vector<StripeEncoded> parts(static_cast<std::size_t>(stripes));
   if (stripes == 1) {
-    parts[0] = encode_png_stripe(rgb, width, 0, height);
+    parts[0] = encode_png_stripe(rgb, width, 0, height, straight_alpha);
   } else {
     std::vector<std::future<StripeEncoded>> futs;
     futs.reserve(static_cast<std::size_t>(stripes - 1));
     for (int s = 1; s < stripes; ++s) {
-      const int y0 = (height * s) / stripes;
-      const int y1 = (height * (s + 1)) / stripes;
-      futs.push_back(std::async(std::launch::async, [=] { return encode_png_stripe(rgb, width, y0, y1); }));
+      const int y0 = png_stripe_begin(height, stripes, s);
+      const int y1 = png_stripe_begin(height, stripes, s + 1);
+      futs.push_back(std::async(std::launch::async, [=] {
+        return encode_png_stripe(rgb, width, y0, y1, straight_alpha);
+      }));
     }
-    parts[0] = encode_png_stripe(rgb, width, 0, height / stripes);
+    parts[0] = encode_png_stripe(rgb, width, 0, png_stripe_begin(height, stripes, 1), straight_alpha);
     for (int s = 1; s < stripes; ++s) parts[static_cast<std::size_t>(s)] = futs[static_cast<std::size_t>(s - 1)].get();
   }
 
   std::size_t idat_bytes = 2 + 5 + 4;
   std::uint32_t adler = 1;
   for (const StripeEncoded& p : parts) {
-    idat_bytes += p.deflate.size();
+    idat_bytes = checked::add(idat_bytes, p.deflate.size());
     adler = adler32_combine(adler, p.adler, p.raw_bytes);
   }
   if (idat_bytes > 0x7FFFFFFFu) fail_png("PNG exceeds 2 GiB IDAT chunk limit");
-  if (!metadata_json.empty() && 5 + metadata_json.size() > 0x7FFFFFFFu)
-    fail_png("PNG tEXt metadata exceeds 2 GiB chunk limit");
   const std::size_t text_chunk_bytes = metadata_json.empty() ? 0 : (12 + 5 + metadata_json.size());
 
   std::vector<std::uint8_t> png;
-  png.reserve(8 + 25 + text_chunk_bytes + 12 + idat_bytes + 12);
+  png.reserve(checked::add(checked::add(57, text_chunk_bytes), idat_bytes));
   static constexpr std::uint8_t k_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
   png.insert(png.end(), k_sig, k_sig + 8);
 
   std::uint8_t ihdr[17] = {'I', 'H', 'D', 'R', 0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 0};
+  ihdr[13] = straight_alpha.empty() ? 2 : 6;
   ihdr[4] = static_cast<std::uint8_t>((width >> 24) & 0xFFu);
   ihdr[5] = static_cast<std::uint8_t>((width >> 16) & 0xFFu);
   ihdr[6] = static_cast<std::uint8_t>((width >> 8) & 0xFFu);
@@ -414,8 +442,22 @@ std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int hei
   return png;
 }
 
+std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height, std::string_view metadata_json) {
+  return encode_png(rgb, width, height, metadata_json, {});
+}
+
+std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height,
+                                   std::string_view metadata_json, std::span<const std::uint8_t> straight_alpha) {
+  return media_detail::encode_png(rgb, width, height, metadata_json, straight_alpha, 0);
+}
+
 void write_png(const std::uint8_t* rgb, int width, int height, const fs::path& path, std::string_view metadata_json) {
-  const std::vector<std::uint8_t> png = encode_png(rgb, width, height, metadata_json);
+  write_png(rgb, width, height, path, metadata_json, {});
+}
+
+void write_png(const std::uint8_t* rgb, int width, int height, const fs::path& path,
+               std::string_view metadata_json, std::span<const std::uint8_t> straight_alpha) {
+  const std::vector<std::uint8_t> png = encode_png(rgb, width, height, metadata_json, straight_alpha);
   std::FILE* fp = os::open_file_write(path);
   const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
   const bool closed = fp == nullptr || std::fclose(fp) == 0;

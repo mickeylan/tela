@@ -94,7 +94,7 @@ class MossPipeline final : public engine::Pipeline {
     dit_.reset();
     auto dit = std::make_unique<Dit>();
     dit->load(*dit_st, stream);
-    check_cuda(cudaStreamSynchronize(stream), "DiT load sync");
+    gpu::sync_setup(stream);
     dit_ = std::move(dit);
 
     configured_ = true;
@@ -113,6 +113,8 @@ class MossPipeline final : public engine::Pipeline {
 
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     if (!configured_) throw std::runtime_error("moss_image: pipeline is not configured");
+    if (in.guide || in.guide_count != 0 || in.sheet || in.sheet_count != 0)
+      throw parse::ValidationError("moss_image: reference images and guides are not supported", "ref");
     const std::string prompt = in.prompt ? in.prompt : "";
     if (prompt.empty()) throw parse::ValidationError("moss_image: prompt is required", "prompt");
     const int width = in.width > 0 ? in.width : 768;
@@ -151,11 +153,11 @@ class MossPipeline final : public engine::Pipeline {
     if (!dit_) {
       auto dit = std::make_unique<Dit>();
       dit->load(*dit_st_, stream);
-      check_cuda(cudaStreamSynchronize(stream), "DiT reload sync");
       dit_ = std::move(dit);
     }
 
     const auto t_enc0 = Clock::now();
+    const auto completed = gpu::Event::create();
     const seppia::text::Tokenizer tok = tokenizer_io::load(tok_path_);
     const std::vector<std::int32_t> pos_ids = tok.encode(format_moss_prompt(prompt), true);
     const std::vector<std::int32_t> neg_ids = tok.encode(format_moss_prompt(neg_prompt), true);
@@ -171,7 +173,8 @@ class MossPipeline final : public engine::Pipeline {
       TextEncoder enc(te_st_);
       enc.encode(pos_ids, pos_ctx.data<__nv_bfloat16>(), stream);
       enc.encode(neg_ids, neg_ctx.data<__nv_bfloat16>(), stream);
-      check_cuda(cudaStreamSynchronize(stream), "text encode sync");
+      completed.record(stream);
+      gpu::sync_stage(completed);
       enc.release_vram();
     }
 
@@ -179,6 +182,10 @@ class MossPipeline final : public engine::Pipeline {
     PreparedContext neg_prep;
     dit_->prepare(pos_ctx.data<__nv_bfloat16>(), n_pos, grid_h, grid_w, pos_prep, stream);
     dit_->prepare(neg_ctx.data<__nv_bfloat16>(), n_neg, grid_h, grid_w, neg_prep, stream);
+    completed.record(stream);
+    gpu::sync_stage(completed);
+    pos_ctx.reset();
+    neg_ctx.reset();
     res.encode_ms = elapsed_ms(t_enc0);
     pm.encode_ms = res.encode_ms;
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 0, opts_.steps, 0, k_dit_layers, width, height, 1, pm);
@@ -207,7 +214,8 @@ class MossPipeline final : public engine::Pipeline {
       kern::euler_update_f32(latent_f32.data<float>(), cond_vel.data<float>(), uncond_vel.data<float>(),
                              static_cast<float>(next_s - s), static_cast<float>(cfg), latent_elems, stream);
       check_cuda(cudaGetLastError(), "moss sample");
-      check_cuda(cudaStreamSynchronize(stream), "moss sample sync");
+      completed.record(stream);
+      gpu::sync_stage(completed);
       const double step_ms = elapsed_ms(t_step0);
       res.step_ms.push_back(step_ms);
       pm.stage_ms = step_ms;
@@ -218,7 +226,6 @@ class MossPipeline final : public engine::Pipeline {
 
     pos_prep = PreparedContext{};
     neg_prep = PreparedContext{};
-    check_cuda(cudaStreamSynchronize(stream), "moss pre-vae sync");
     dit_.reset();
 
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, total_steps, total_steps, 0, k_dit_layers, width, height, 1,
@@ -239,11 +246,9 @@ class MossPipeline final : public engine::Pipeline {
     flux2_vae::AutoEncoder vae;
     vae.set_device(device_);
     vae.load_decoder(*vae_st_, stream);
-    check_cuda(cudaStreamSynchronize(stream), "VAE load sync");
     std::vector<std::uint8_t> gen_rgb =
         vae.decode_device(unpatch.data<float>(), 2 * grid_h, 2 * grid_w, budget_, stream);
     vae.release_vram();
-    check_cuda(cudaStreamSynchronize(stream), "VAE decode sync");
     if (gen_rgb.size() != static_cast<std::size_t>(gen_w) * std::size_t(gen_h) * 3u) {
       throw std::runtime_error("moss_image: VAE decoder returned an unexpected frame size");
     }
@@ -270,7 +275,7 @@ class MossPipeline final : public engine::Pipeline {
   void free_vram(cudaStream_t stream) override {
     if (!configured_) return;
     gpu::DeviceGuard dg(device_);
-    if (stream) (void)cudaStreamSynchronize(stream);
+    gpu::drain_teardown(stream);
     dit_.reset();
   }
 

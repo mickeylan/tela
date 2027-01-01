@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/safetensors.h"
 #include "kernels/linear/blas.h"
 
@@ -25,47 +26,18 @@ inline std::size_t align_up(std::size_t bytes, std::size_t align = 256) noexcept
 class DevBuffer {
  public:
   DevBuffer() = default;
-  ~DevBuffer() noexcept { reset(); }
-  DevBuffer(const DevBuffer&) = delete;
-  DevBuffer& operator=(const DevBuffer&) = delete;
-  DevBuffer(DevBuffer&& other) noexcept : ptr_(other.ptr_), bytes_(other.bytes_) {
-    other.ptr_ = nullptr;
-    other.bytes_ = 0;
-  }
-  DevBuffer& operator=(DevBuffer&& other) noexcept {
-    if (this != &other) {
-      reset();
-      ptr_ = other.ptr_;
-      bytes_ = other.bytes_;
-      other.ptr_ = nullptr;
-      other.bytes_ = 0;
-    }
-    return *this;
-  }
-
   void allocate(std::size_t bytes, const char* what = "allocation") {
-    if (bytes_ == bytes && ptr_) return;
-    reset();
-    if (bytes == 0) return;
-    check_cuda(cudaMalloc(&ptr_, bytes), what);
-    bytes_ = bytes;
+    if (!storage_.try_resize(bytes)) check_cuda(cudaErrorMemoryAllocation, what);
   }
-  void reset() noexcept {
-    if (ptr_) cudaFree(ptr_);
-    ptr_ = nullptr;
-    bytes_ = 0;
-  }
+  void reset() noexcept { storage_.release(); }
   template <class T>
-  T* data() const noexcept {
-    return static_cast<T*>(ptr_);
-  }
-  void* raw() const noexcept { return ptr_; }
-  std::size_t bytes() const noexcept { return bytes_; }
-  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+  T* data() const noexcept { return static_cast<T*>(raw()); }
+  void* raw() const noexcept { return bytes() ? storage_.at(0) : nullptr; }
+  std::size_t bytes() const noexcept { return storage_.capacity(); }
+  explicit operator bool() const noexcept { return bytes() != 0; }
 
  private:
-  void* ptr_ = nullptr;
-  std::size_t bytes_ = 0;
+  Arena storage_;
 };
 
 class BumpArena {

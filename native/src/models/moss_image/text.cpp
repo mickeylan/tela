@@ -1,5 +1,6 @@
 #include "models/moss_image/text.h"
 
+#include "core/pinned_uploader.h"
 #include "kernels/attn/gqa_prefill.h"
 #include "kernels/linear/linear.h"
 #include "models/moss_image/config.h"
@@ -93,6 +94,7 @@ struct TextEncoder::Impl {
   int scratch_seq = 0;
 
   DevBuffer x, y, proj, z, mixed, conv, up, gate, k_buf, v_buf, a_buf, b_buf, g_buf, cos_buf, sin_buf, coded;
+  PinnedUploader transfers{"moss_text"};
 
   std::array<float, 256 * 256> basis{};
 
@@ -166,9 +168,7 @@ struct TextEncoder::Impl {
     std::vector<bf16> host(count);
     for (std::size_t i = 0; i < count; ++i) host[i] = __float2bfloat16(src[i]);
     auto* p = arena.alloc<bf16>(count);
-    check_cuda(cudaMemcpyAsync(p, host.data(), count * sizeof(bf16), cudaMemcpyHostToDevice, stream),
-               "f32->bf16 upload");
-    check_cuda(cudaStreamSynchronize(stream), "f32->bf16 upload sync");
+    transfers.upload(p, host.data(), count * sizeof(bf16), stream);
     return p;
   }
 
@@ -179,9 +179,7 @@ struct TextEncoder::Impl {
     std::vector<float> host(count);
     for (std::size_t i = 0; i < count; ++i) host[i] = __bfloat162float(src[i]);
     auto* p = arena.alloc<float>(count);
-    check_cuda(cudaMemcpyAsync(p, host.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream),
-               "bf16->f32 upload");
-    check_cuda(cudaStreamSynchronize(stream), "bf16->f32 upload sync");
+    transfers.upload(p, host.data(), count * sizeof(float), stream);
     return p;
   }
 
@@ -278,17 +276,12 @@ struct TextEncoder::Impl {
 
     std::vector<bf16> emb_host(static_cast<std::size_t>(seq) * k_text_hidden);
     embed_rows(ids, emb_host.data());
-    check_cuda(cudaMemcpyAsync(xp, emb_host.data(), emb_host.size() * sizeof(bf16), cudaMemcpyHostToDevice, stream),
-               "embedding upload");
-    check_cuda(cudaStreamSynchronize(stream), "embedding upload sync");
+    transfers.upload(xp, emb_host.data(), emb_host.size() * sizeof(bf16), stream);
 
     std::vector<bf16> cos_h, sin_h;
     make_rope(seq, cos_h, sin_h);
-    check_cuda(cudaMemcpyAsync(cosp, cos_h.data(), cos_h.size() * sizeof(bf16), cudaMemcpyHostToDevice, stream),
-               "text cos upload");
-    check_cuda(cudaMemcpyAsync(sinp, sin_h.data(), sin_h.size() * sizeof(bf16), cudaMemcpyHostToDevice, stream),
-               "text sin upload");
-    check_cuda(cudaStreamSynchronize(stream), "text rope upload sync");
+    transfers.upload(cosp, cos_h.data(), cos_h.size() * sizeof(bf16), stream);
+    transfers.upload(sinp, sin_h.data(), sin_h.size() * sizeof(bf16), stream);
 
     for (int i = 0; i < k_text_layers; ++i) {
       arena.clear();

@@ -17,7 +17,7 @@ using check::require;
 using namespace tela;
 using namespace tela::models::krea2;
 
-using Table = std::map<std::string, TensorDesc>;
+using Table = std::map<std::string, tela::models::krea2::TensorSpec>;
 
 Table baseline() {
   Table m;
@@ -27,7 +27,7 @@ Table baseline() {
 
 std::optional<std::string> check_table(const Table& m) {
   const std::vector<ExpectedTensor> expected = dit_expected();
-  const TensorLookup lookup = [&m](std::string_view name) -> std::optional<TensorDesc> {
+  const TensorLookup lookup = [&m](std::string_view name) -> std::optional<tela::models::krea2::TensorSpec> {
     const auto it = m.find(std::string(name));
     if (it == m.end()) return std::nullopt;
     return it->second;

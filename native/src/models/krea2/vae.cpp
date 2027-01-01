@@ -1,13 +1,17 @@
 #include "models/krea2/vae.h"
 
+#include "core/arena.h"
 #include "core/check.h"
+#include "core/pinned_uploader.h"
 #include "kernels/linear/blas.h"
 #include "models/krea2/checkpoint.h"
 #include "models/krea2/config.h"
 #include "models/krea2/kernels/vae_kernels.h"
+#include "nn/ctx.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
@@ -17,45 +21,17 @@
 namespace tela::models::krea2 {
 namespace {
 
-thread_local cudaStream_t g_vae_stream = nullptr;
-
 struct DevBuf {
+  Arena storage;
   float* p = nullptr;
-  DevBuf() = default;
-  DevBuf(const DevBuf&) = delete;
-  DevBuf& operator=(const DevBuf&) = delete;
-  DevBuf(DevBuf&& o) noexcept : p(o.p) { o.p = nullptr; }
-  DevBuf& operator=(DevBuf&& o) noexcept {
-    if (this != &o) {
-      clear();
-      p = o.p;
-      o.p = nullptr;
-    }
-    return *this;
-  }
-  ~DevBuf() { clear(); }
   void alloc(std::size_t count) {
-    clear();
-    if (count == 0) return;
-    if (g_vae_stream) {
-      CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&p), count * sizeof(float), g_vae_stream));
-    } else {
-      CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&p), count * sizeof(float)));
-    }
-  }
-  void clear() noexcept {
-    if (p) {
-      if (g_vae_stream)
-        cudaFreeAsync(p, g_vae_stream);
-      else
-        cudaFree(p);
-    }
-    p = nullptr;
+    storage.resize(count * sizeof(float));
+    p = reinterpret_cast<float*>(storage.at(0));
   }
 };
 
 struct FMap {
-  DevBuf data;
+  float* data = nullptr;
   int H = 0, W = 0, C = 0;
   std::size_t rows() const noexcept { return static_cast<std::size_t>(H) * W; }
   std::size_t count() const noexcept { return rows() * C; }
@@ -97,8 +73,9 @@ struct VaeDecoder::Impl {
   NormW norm_out;
   ConvW conv_out;
 
-  DevBuf col, workspace, mean_dev, std_dev;
-  float* ws() noexcept { return workspace.p; }
+  Arena scratch;
+  DevBuf workspace, mean_dev, std_dev;
+  PinnedUploader transfers{"krea2_vae"};
 
   std::vector<float> read_f32(const std::string& key, std::initializer_list<std::int64_t> expected) const {
     const TensorView& tv = st->at(key);
@@ -121,12 +98,12 @@ struct VaeDecoder::Impl {
     return host;
   }
 
-  ConvW load_conv5d(const std::string& key, int co, int ci, int kt, int kh, int kw, int kslice) const {
+  ConvW load_conv5d(const std::string& key, int co, int ci, int kt, int kh, int kw, int kslice) {
     return load_conv_impl(key, co, ci, kt, kh, kw, kslice, true);
   }
 
   ConvW load_conv_impl(const std::string& key, int co, int ci, int kt, int kh, int kw, int kslice,
-                       bool rank5) const {
+                       bool rank5) {
     ConvW out;
     out.co = co;
     out.ci = ci;
@@ -162,12 +139,12 @@ struct VaeDecoder::Impl {
     const std::vector<float> bias = read_f32(key + ".bias", {co});
     out.w.alloc(packed.size());
     out.b.alloc(bias.size());
-    CUDA_CHECK(cudaMemcpy(out.w.p, packed.data(), packed.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(out.b.p, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice));
+    transfers.upload(out.w.p, packed.data(), packed.size() * sizeof(float), stream_);
+    transfers.upload(out.b.p, bias.data(), bias.size() * sizeof(float), stream_);
     return out;
   }
 
-  NormW load_norm(const std::string& key, int channels) const {
+  NormW load_norm(const std::string& key, int channels) {
     NormW out;
     out.c = channels;
     const TensorView& tv = st->at(key);
@@ -181,11 +158,11 @@ struct VaeDecoder::Impl {
       src.file->read_cached(src.offset_bytes, host.data(), tv.bytes);
     }
     out.gamma.alloc(host.size());
-    CUDA_CHECK(cudaMemcpy(out.gamma.p, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice));
+    transfers.upload(out.gamma.p, host.data(), host.size() * sizeof(float), stream_);
     return out;
   }
 
-  ResBlock load_resblock(const std::string& prefix, int ci, int co, bool shortcut) const {
+  ResBlock load_resblock(const std::string& prefix, int ci, int co, bool shortcut) {
     ResBlock b;
     b.n1 = load_norm(prefix + ".residual.0.gamma", ci);
     b.c1 = load_conv5d(prefix + ".residual.2", co, ci, 3, 3, 3, 2);
@@ -196,24 +173,20 @@ struct VaeDecoder::Impl {
     return b;
   }
 
-  ConvW load_conv4(const std::string& key, int co, int ci, int kh, int kw) const {
+  ConvW load_conv4(const std::string& key, int co, int ci, int kh, int kw) {
     return load_conv_impl(key, co, ci, 1, kh, kw, 0, false);
   }
 
-  FMap alloc_map(int H, int W, int C) {
-    FMap m;
-    m.H = H;
-    m.W = W;
-    m.C = C;
-    m.data.alloc(std::size_t(H) * W * C);
-    return m;
+  static float* take(nn::Ctx& ctx, std::size_t count) {
+    return static_cast<float*>(ctx.alloc_ws(count * sizeof(float)).data);
   }
 
-  FMap clone(const FMap& in) {
-    FMap m = alloc_map(in.H, in.W, in.C);
-    CUDA_CHECK(cudaMemcpyAsync(m.data.p, in.data.p, in.count() * sizeof(float), cudaMemcpyDeviceToDevice,
-                               stream_));
-    return m;
+  static FMap map(nn::Ctx& ctx, int h, int w, int c) {
+    return {take(ctx, std::size_t(h) * w * c), h, w, c};
+  }
+
+  void copy(const FMap& in, const FMap& out) {
+    CUDA_CHECK(cudaMemcpyAsync(out.data, in.data, in.count() * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
   }
 
   cudaStream_t stream_ = nullptr;
@@ -234,115 +207,147 @@ struct VaeDecoder::Impl {
                        stream_);
   }
 
-  FMap conv2d(const FMap& in, const ConvW& w) {
+  void conv2d(nn::Ctx& ctx, const FMap& in, const ConvW& w, const FMap& out) {
     const int H = in.H, W = in.W, P = H * W;
-    FMap out = alloc_map(H, W, w.co);
     if (w.kh == 1 && w.kw == 1) {
-      gemm(in.data.p, w.w.p, w.b.p, out.data.p, P, w.co, in.C);
-      return out;
+      if (!ctx.is_measuring()) gemm(in.data, w.w.p, w.b.p, out.data, P, w.co, in.C);
+      return;
     }
     const int K = in.C * w.kh * w.kw;
     const std::size_t target = 64u * 1024u * 1024u;
     int chunk = static_cast<int>(target / (std::size_t(K) * sizeof(float)));
     chunk = std::min(P, std::max(256, chunk));
-    if (static_cast<std::size_t>(chunk) * K > col_cap_) {
-      col_cap_ = static_cast<std::size_t>(chunk) * K;
-      col.alloc(col_cap_);
-    }
+    const auto local = ctx.scope();
+    float* col = take(ctx, std::size_t(chunk) * K);
+    if (ctx.is_measuring()) return;
     for (int p0 = 0; p0 < P; p0 += chunk) {
       const int n = std::min(chunk, P - p0);
-      vae_kern::im2col_f32(in.data.p, col.p, H, W, in.C, w.kh, w.kw, w.kh / 2, p0, n, stream_);
-      gemm(col.p, w.w.p, w.b.p, out.data.p + static_cast<std::size_t>(p0) * w.co, n, w.co, K);
+      vae_kern::im2col_f32(in.data, col, H, W, in.C, w.kh, w.kw, w.kh / 2, p0, n, stream_);
+      gemm(col, w.w.p, w.b.p, out.data + static_cast<std::size_t>(p0) * w.co, n, w.co, K);
     }
-    return out;
   }
 
   void rms_norm(FMap& m, const NormW& n) {
-    vae_kern::rms_norm_f32(m.data.p, n.gamma.p, static_cast<int>(m.rows()), m.C, stream_);
+    vae_kern::rms_norm_f32(m.data, n.gamma.p, static_cast<int>(m.rows()), m.C, stream_);
   }
   void rms_norm_silu(FMap& m, const NormW& n) {
-    vae_kern::rms_norm_silu_f32(m.data.p, n.gamma.p, static_cast<int>(m.rows()), m.C, stream_);
+    vae_kern::rms_norm_silu_f32(m.data, n.gamma.p, static_cast<int>(m.rows()), m.C, stream_);
   }
 
-  FMap resnet(const FMap& in, const ResBlock& r) {
-    FMap h;
-    if (r.has_shortcut) h = conv2d(in, r.shortcut);
-    const float* const residual = r.has_shortcut ? h.data.p : in.data.p;
-    FMap x = clone(in);
-    rms_norm_silu(x, r.n1);
-    FMap y = conv2d(x, r.c1);
-    rms_norm_silu(y, r.n2);
-    FMap z = conv2d(y, r.c2);
-    vae_kern::add_f32(z.data.p, residual, static_cast<std::int64_t>(z.count()), stream_);
-    return z;
+  void resnet(nn::Ctx& ctx, const FMap& in, const ResBlock& r, const FMap& out) {
+    const auto local = ctx.scope();
+    const FMap shortcut = r.has_shortcut ? map(ctx, in.H, in.W, r.shortcut.co) : in;
+    if (r.has_shortcut) conv2d(ctx, in, r.shortcut, shortcut);
+    FMap y = map(ctx, in.H, in.W, r.c1.co);
+    {
+      const auto intermediate = ctx.scope();
+      FMap x = map(ctx, in.H, in.W, in.C);
+      if (!ctx.is_measuring()) { copy(in, x); rms_norm_silu(x, r.n1); }
+      conv2d(ctx, x, r.c1, y);
+    }
+    if (!ctx.is_measuring()) rms_norm_silu(y, r.n2);
+    conv2d(ctx, y, r.c2, out);
+    if (!ctx.is_measuring()) vae_kern::add_f32(out.data, shortcut.data, static_cast<std::int64_t>(out.count()), stream_);
   }
 
-  FMap attention(const FMap& in, const AttentionW& a) {
+  void attention(nn::Ctx& ctx, const FMap& in, const AttentionW& a, const FMap& out) {
+    const auto local = ctx.scope();
     const int P = in.H * in.W, C = in.C;
-    FMap x = clone(in);
-    rms_norm(x, a.norm);
-    FMap qkv = conv2d(x, a.to_qkv);
     const std::size_t pc = std::size_t(P) * C;
+    float* q = take(ctx, pc);
+    float* k = take(ctx, pc);
+    float* v = take(ctx, pc);
+    {
+      const auto intermediate = ctx.scope();
+      FMap x = map(ctx, in.H, in.W, C);
+      FMap qkv = map(ctx, in.H, in.W, a.to_qkv.co);
+      if (!ctx.is_measuring()) { copy(in, x); rms_norm(x, a.norm); }
+      conv2d(ctx, x, a.to_qkv, qkv);
+      if (!ctx.is_measuring()) vae_kern::split_qkv_f32(qkv.data, q, k, v, P, C, stream_);
+    }
     constexpr std::size_t k_score_chunk_floats = 16u * 1024u * 1024u;
     const int qchunk = std::min(P, std::max(1, static_cast<int>(k_score_chunk_floats / std::size_t(P))));
-    DevBuf q, k, v, scores, o;
-    q.alloc(pc);
-    k.alloc(pc);
-    v.alloc(pc);
-    scores.alloc(std::size_t(qchunk) * P);
-    o.alloc(pc);
-    vae_kern::split_qkv_f32(qkv.data.p, q.p, k.p, v.p, P, C, stream_);
+    float* scores = take(ctx, std::size_t(qchunk) * P);
+    float* o = take(ctx, pc);
+    if (ctx.is_measuring()) return;
     const float scale = 1.0f / std::sqrt(static_cast<float>(C));
     for (int q0 = 0; q0 < P; q0 += qchunk) {
       const int qn = std::min(qchunk, P - q0);
-      linear::sgemm_rm(false, true, qn, P, C, 1.0f, q.p + std::size_t(q0) * C, C, k.p, C, 0.0f, scores.p, P, true,
+      linear::sgemm_rm(false, true, qn, P, C, 1.0f, q + std::size_t(q0) * C, C, k, C, 0.0f, scores, P, true,
                        workspace.p, k_gemm_workspace_bytes, stream_);
-      vae_kern::softmax_scaled_rows_f32(scores.p, qn, P, scale, stream_);
-      linear::sgemm_rm(false, false, qn, C, P, 1.0f, scores.p, P, v.p, C, 0.0f, o.p + std::size_t(q0) * C, C, true,
+      vae_kern::softmax_scaled_rows_f32(scores, qn, P, scale, stream_);
+      linear::sgemm_rm(false, false, qn, C, P, 1.0f, scores, P, v, C, 0.0f, o + std::size_t(q0) * C, C, true,
                        workspace.p, k_gemm_workspace_bytes, stream_);
     }
-    gemm(o.p, a.proj.w.p, a.proj.b.p, x.data.p, P, C, C);
-    vae_kern::add_f32(x.data.p, in.data.p, static_cast<std::int64_t>(pc), stream_);
-    return x;
+    gemm(o, a.proj.w.p, a.proj.b.p, out.data, P, C, C);
+    vae_kern::add_f32(out.data, in.data, static_cast<std::int64_t>(pc), stream_);
   }
 
-  FMap upsample_conv(const FMap& in, const ConvW& w) {
-    FMap up = alloc_map(in.H * 2, in.W * 2, in.C);
-    vae_kern::upsample2x_f32(in.data.p, up.data.p, in.H, in.W, in.C, stream_);
-    return conv2d(up, w);
-  }
-
-  std::size_t col_cap_ = 0;
-
-  FMap decode_map(const FMap& z_in) {
-    FMap z = conv2d(z_in, post_quant);
-    FMap x = conv2d(z, conv_in);
-    x = resnet(x, mid0);
-    x = attention(x, attn);
-    x = resnet(x, mid2);
+  std::vector<std::uint8_t> decode_map(nn::Ctx& ctx, VaeDecoder::Latent input, int h, int w,
+                                       std::vector<float>* out_float) {
+    const auto* nhwc = std::get_if<const float*>(&input);
+    const int H = nhwc ? h : h * 2, W = nhwc ? w : w * 2;
+    const std::size_t lane_elems = std::size_t(H) * W * 64 * norm_out.c;
+    float* lanes[] = {take(ctx, lane_elems), take(ctx, lane_elems)};
+    FMap x{lanes[0], H, W, post_quant.co};
+    {
+      const auto local = ctx.scope();
+      const FMap latent = map(ctx, H, W, post_quant.ci);
+      if (!ctx.is_measuring()) {
+        if (nhwc) {
+          transfers.upload(latent.data, *nhwc, latent.count() * sizeof(float), stream_);
+        } else {
+          vae_kern::unpack_latent_nhwc_f32(std::get<const __nv_bfloat16*>(input), mean_dev.p, std_dev.p,
+                                          latent.data, h, w, stream_);
+        }
+      }
+      conv2d(ctx, latent, post_quant, x);
+    }
+    int next_lane = 1;
+    const auto next = [&](int height, int width, int channels) {
+      FMap out{lanes[next_lane], height, width, channels};
+      if (out.count() > lane_elems) throw std::logic_error("krea2 VAE: activation exceeds lane capacity");
+      next_lane ^= 1;
+      return out;
+    };
+    const FMap embedded = next(H, W, conv_in.co);
+    conv2d(ctx, x, conv_in, embedded);
+    x = embedded;
+    const auto residual = [&](const ResBlock& block) {
+      const FMap out = next(x.H, x.W, block.c2.co);
+      resnet(ctx, x, block, out);
+      x = out;
+    };
+    residual(mid0);
+    const FMap attended = next(x.H, x.W, x.C);
+    attention(ctx, x, attn, attended);
+    x = attended;
+    residual(mid2);
     for (int b = 0; b < 4; ++b) {
-      for (int j = 0; j < 3; ++j) x = resnet(x, up[b][j]);
-      if (b < 3) x = upsample_conv(x, upsampler[b]);
+      for (const auto& block : up[b]) residual(block);
+      if (b < 3) {
+        const auto local = ctx.scope();
+        const FMap expanded = map(ctx, x.H * 2, x.W * 2, x.C);
+        const FMap out = next(expanded.H, expanded.W, upsampler[b].co);
+        if (!ctx.is_measuring()) vae_kern::upsample2x_f32(x.data, expanded.data, x.H, x.W, x.C, stream_);
+        conv2d(ctx, expanded, upsampler[b], out);
+        x = out;
+      }
     }
-    rms_norm_silu(x, norm_out);
-    return conv2d(x, conv_out);
-  }
-
-  std::vector<std::uint8_t> finish(const FMap& out, std::vector<float>* out_float) {
-    const int pixels = out.H * out.W;
-    const std::size_t n = std::size_t(pixels) * 3;
-    DevBuf rgb_buf;
-    rgb_buf.alloc((n + 3) / 4);
-    std::uint8_t* rgb_dev = reinterpret_cast<std::uint8_t*>(rgb_buf.p);
-    DevBuf fbuf;
-    if (out_float) fbuf.alloc(n);
-    vae_kern::to_rgb_f32(out.data.p, rgb_dev, out_float ? fbuf.p : nullptr, pixels, stream_);
+    const FMap out = next(x.H, x.W, conv_out.co);
+    if (!ctx.is_measuring()) rms_norm_silu(x, norm_out);
+    conv2d(ctx, x, conv_out, out);
+    const std::size_t n = out.count();
+    auto* rgb_dev = static_cast<std::uint8_t*>(ctx.alloc_ws(n).data);
+    float* fbuf = out_float ? take(ctx, n) : nullptr;
+    if (ctx.is_measuring()) return {};
+    vae_kern::to_rgb_f32(out.data, rgb_dev, fbuf, static_cast<int>(out.rows()), stream_);
     std::vector<std::uint8_t> rgb(n);
-    CUDA_CHECK(cudaMemcpyAsync(rgb.data(), rgb_dev, n, cudaMemcpyDeviceToHost, stream_));
-    if (out_float) out_float->resize(n);
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (out_float)
-      CUDA_CHECK(cudaMemcpy(out_float->data(), fbuf.p, n * sizeof(float), cudaMemcpyDeviceToHost));
+    transfers.download(rgb.data(), rgb_dev, n, stream_);
+    if (out_float) {
+      out_float->resize(n);
+      transfers.download(out_float->data(), fbuf, n * sizeof(float), stream_);
+    }
     return rgb;
   }
 
@@ -375,15 +380,14 @@ struct VaeDecoder::Impl {
     workspace.alloc(k_gemm_workspace_bytes / sizeof(float));
     mean_dev.alloc(k_vae_mean.size());
     std_dev.alloc(k_vae_std.size());
-    CUDA_CHECK(cudaMemcpy(mean_dev.p, k_vae_mean.data(), k_vae_mean.size() * sizeof(float),
-                          cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(std_dev.p, k_vae_std.data(), k_vae_std.size() * sizeof(float), cudaMemcpyHostToDevice));
+    transfers.upload(mean_dev.p, k_vae_mean.data(), k_vae_mean.size() * sizeof(float), stream_);
+    transfers.upload(std_dev.p, k_vae_std.data(), k_vae_std.size() * sizeof(float), stream_);
+    gpu::sync_setup(stream_);
   }
 };
 
 VaeDecoder::VaeDecoder(std::shared_ptr<const Safetensors> checkpoint, cudaStream_t stream)
     : impl_(std::make_unique<Impl>()) {
-  g_vae_stream = stream;
   impl_->st = std::move(checkpoint);
   impl_->stream_ = stream;
   impl_->load(*impl_->st);
@@ -393,34 +397,26 @@ VaeDecoder::~VaeDecoder() = default;
 
 void VaeDecoder::free_vram(cudaStream_t stream) noexcept {
   if (!impl_) return;
-  if (stream) cudaStreamSynchronize(stream);
-  impl_->col.clear();
-  impl_->col_cap_ = 0;
+  gpu::drain_teardown(stream);
+  impl_->scratch.release();
 }
 
-std::vector<std::uint8_t> VaeDecoder::decode_nhwc(const float* latent_nhwc_host, int hlat, int wlat,
-                                                  cudaStream_t stream,
-                                                  std::vector<float>* out_float) {
+std::vector<std::uint8_t> VaeDecoder::decode(Latent input, int h, int w, cudaStream_t stream,
+                                            std::vector<float>* out_float) {
+  const int scale = std::holds_alternative<const float*>(input) ? 8 : 16;
+  if (h <= 0 || w <= 0 || std::int64_t(h) * w > std::numeric_limits<int>::max() / (scale * scale) ||
+      !std::visit([](const auto* data) { return data != nullptr; }, input))
+    throw std::invalid_argument("krea2 VAE: invalid latent");
   Impl& im = *impl_;
   im.stream_ = stream;
-  g_vae_stream = stream;
-  FMap z = im.alloc_map(hlat, wlat, 16);
-  CUDA_CHECK(cudaMemcpyAsync(z.data.p, latent_nhwc_host, z.count() * sizeof(float), cudaMemcpyHostToDevice,
-                             stream));
-  FMap out = im.decode_map(z);
-  return im.finish(out, out_float);
-}
-
-std::vector<std::uint8_t> VaeDecoder::decode_packed(const __nv_bfloat16* packed_device, int grid_h, int grid_w,
-                                                    cudaStream_t stream,
-                                                    std::vector<float>* out_float) {
-  Impl& im = *impl_;
-  im.stream_ = stream;
-  g_vae_stream = stream;
-  FMap latent = im.alloc_map(grid_h * 2, grid_w * 2, 16);
-  vae_kern::unpack_latent_nhwc_f32(packed_device, im.mean_dev.p, im.std_dev.p, latent.data.p, grid_h, grid_w, stream);
-  FMap out = im.decode_map(latent);
-  return im.finish(out, out_float);
+  auto measure = nn::Ctx::measure();
+  im.decode_map(measure, input, h, w, out_float);
+  im.scratch.ensure(measure.total_bytes());
+  auto placed = nn::Ctx::over(im.scratch.at(0), im.scratch.capacity(), stream);
+  gpu::StreamSyncGuard drain(stream);
+  auto rgb = im.decode_map(placed, input, h, w, out_float);
+  drain.dismiss();
+  return rgb;
 }
 
 }

@@ -125,9 +125,6 @@ int main() {
       }
       CHECK(err < threshold);
     };
-    // The short empty-prompt sequence has one BF16-sensitive row (row 6) against
-    // both the reference SDPA and eager captures; keep it sanity-bounded while the
-    // primary T2I prompt is held to the tight parity threshold.
     run(got_neg, want_neg, "negative", 0.20);
     run(got_pos, want_pos, "positive", 0.08);
     text_encoder::release_scratch(*enc);

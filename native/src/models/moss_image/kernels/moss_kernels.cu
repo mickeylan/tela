@@ -49,12 +49,6 @@ __global__ void gated_residual_add_kernel(__nv_bfloat16* x, const __nv_bfloat16*
   x[idx] = __float2bfloat16(__bfloat162float(x[idx]) + gated);
 }
 
-__global__ void bias_add_bf16_kernel(__nv_bfloat16* y, const __nv_bfloat16* bias, int cols) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int d = int(idx % std::size_t(cols));
-  y[idx] = __float2bfloat16(__bfloat162float(y[idx]) + __bfloat162float(bias[d]));
-}
-
 __global__ void silu_inplace_bf16_kernel(__nv_bfloat16* x, std::size_t count) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -461,12 +455,6 @@ void gated_residual_add(__nv_bfloat16* x, const __nv_bfloat16* branch, const __n
   if (rows <= 0 || dim <= 0) return;
   const std::size_t count = std::size_t(rows) * dim;
   gated_residual_add_kernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(x, branch, gate, rows, dim);
-}
-
-void bias_add_bf16(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream) {
-  if (rows <= 0 || cols <= 0) return;
-  const std::size_t count = std::size_t(rows) * cols;
-  bias_add_bf16_kernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(y, bias, cols);
 }
 
 void silu_inplace_bf16(__nv_bfloat16* x, std::size_t count, cudaStream_t stream) {

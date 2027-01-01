@@ -655,6 +655,31 @@ target_link_libraries(tela_qwen3vl PUBLIC tela_common)
 target_include_directories(tela_qwen3vl SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_qwen3vl)
 
+add_library(tela_wevisone STATIC
+  src/models/wevisone/prompt.cpp
+  src/models/wevisone/preprocess.cpp
+  src/models/wevisone/pipeline.cpp
+  src/models/wevisone/mask_decoder.cpp
+  src/models/wevisone/kernels/mask_kernels.cu
+)
+target_link_libraries(tela_wevisone PUBLIC tela_qwen3vl tela_kernels tela_common)
+target_include_directories(tela_wevisone SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_wevisone)
+
+add_library(tela_sam3 STATIC
+  src/models/sam3/tokenizer.cpp
+  src/models/sam3/sam3_common.cpp
+  src/models/sam3/sam3_clip.cpp
+  src/models/sam3/sam3_detector.cpp
+  src/models/sam3/sam3_interactive.cpp
+  src/models/sam3/sam3.cpp
+  src/models/sam3/kernels/sam3_kernels.cu
+)
+target_include_directories(tela_sam3 PUBLIC src)
+target_include_directories(tela_sam3 SYSTEM PRIVATE third_party)
+target_link_libraries(tela_sam3 PUBLIC tela_seppia_text tela_utf8proc tela_common tela_kernels)
+tela_apply_warnings(tela_sam3)
+
 add_library(tela_qwen35 STATIC
   src/models/qwen35/weights.cpp
   src/models/qwen35/qwen35.cpp
@@ -942,11 +967,12 @@ tela_apply_warnings(tela_cli_support)
 add_executable(tela-cli
   apps/tela/main.cpp
   apps/tela/render.cpp
+  apps/tela/detect.cpp
   apps/tela/quantize.cpp
   apps/tela/refmod.cpp
 )
 set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
-target_link_libraries(tela-cli PRIVATE tela_cli_support)
+target_link_libraries(tela-cli PRIVATE tela_cli_support tela_wevisone tela_sam3)
 if(MSVC)
   target_sources(tela-cli PRIVATE apps/tela/tela.manifest)
 endif()
@@ -1167,6 +1193,10 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_inpaint tests/cpu/engine/engine_inpaint.cpp tela_engine)
   tela_add_test(cpu h3_av_latent tests/cpu/models/h3_av_latent.cpp tela_cli_support)
   add_dependencies(test_h3_av_latent tela-cli)
+  tela_add_test(cpu wevisone_prompt tests/cpu/models/wevisone_prompt.cpp tela_wevisone)
+  tela_add_test(cpu wevisone_preprocess tests/cpu/models/wevisone_preprocess.cpp tela_wevisone)
+  tela_add_test(cpu sam3_tokenizer tests/cpu/models/sam3_tokenizer.cpp tela_sam3)
+  tela_add_test(l0 sam3_probe tests/l0/models/sam3_probe.cpp tela_sam3)
   tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu engine_interactions tests/cpu/engine/engine_interactions.cpp tela_cli_support)
   tela_add_test(cpu engine_media tests/cpu/engine/engine_media.cpp tela_engine_util)
@@ -1460,6 +1490,8 @@ if(TELA_TESTS)
   tela_add_test(l0 ring_mid_piece0_unwind_and_fifo tests/l0/ring_mid_piece0_unwind_and_fifo.cpp tela_core)
   tela_add_test(l0 pinned_overlap_repin_and_rollback tests/l0/pinned_overlap_repin_and_rollback.cpp tela_core)
   tela_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp tela_qwen3vl test_common_kernels)
+  tela_add_test(l0 wevisone_mask_probe tests/l0/models/wevisone_mask_probe.cpp tela_wevisone)
+  tela_add_test(l0 wevisone_pipeline_probe tests/l0/models/wevisone_pipeline_probe.cpp tela_wevisone tela_media_host)
   tela_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp tela_h3_video_vae)
   tela_add_test(l0 vae_dec_fp16 tests/l0/vae_dec_fp16.cpp tela_h3_video_vae)
   tela_add_test(l0 head_group_attn tests/l0/head_group_attn.cu tela_kernels tela_nn tela_lora tela_plan)

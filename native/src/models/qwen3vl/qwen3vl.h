@@ -274,7 +274,6 @@ struct Picture {
   int h = 0, w = 0;
   std::vector<std::uint8_t> vision_keep;
   int label_index = 0;
-  // Optional RGB float32 NHWC [h, w, 3] in [0,1]. Takes precedence over rgb.
   const float* rgb_f32 = nullptr;
 };
 
@@ -366,6 +365,50 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
 
 std::vector<__nv_bfloat16> encode(Encoder& encoder, const TokenBatch& batch, cudaStream_t stream);
 std::vector<__nv_bfloat16> encode_taps(Encoder& encoder, const TapBatch& batch, cudaStream_t stream);
+bool ensure_vram_cache(Encoder& encoder, cudaStream_t stream);
+std::vector<float> logits(Encoder& encoder, std::span<const __nv_bfloat16> hidden, int rows, cudaStream_t stream);
+
+struct VisionTap {
+  int block = 0;
+  float* out = nullptr;  // [patches, vision_hidden], merge-window order
+};
+
+struct PrefillBatch {
+  std::span<const std::int32_t> ids;
+  std::span<const float> positions;
+  std::span<const Picture> pictures = {};
+  std::span<const Grid> grids = {};
+  std::span<const std::pair<int, int>> vision_spans = {};
+  __nv_bfloat16* kv_cache = nullptr;
+  int kv_capacity_rows = 0;
+  const VisionTap* premerge_taps = nullptr;
+  int premerge_count = 0;
+  bool apply_final_norm = true;
+  bool return_raw_all = false;
+};
+
+struct PrefillResult {
+  std::vector<__nv_bfloat16> last;
+  std::vector<__nv_bfloat16> raw_all;
+};
+
+PrefillResult prefill(Encoder& encoder, const PrefillBatch& batch, cudaStream_t stream);
+
+struct DecodeBatch {
+  std::int32_t token_id = 0;
+  float position = 0.0f;
+  __nv_bfloat16* kv_cache = nullptr;
+  int kv_capacity_rows = 0;
+  int cached_rows = 0;
+  bool apply_final_norm = true;
+};
+
+struct DecodeResult {
+  std::vector<__nv_bfloat16> raw;
+  std::vector<__nv_bfloat16> normalized;
+};
+
+DecodeResult decode(Encoder& encoder, const DecodeBatch& batch, cudaStream_t stream);
 
 Batch encode(Encoder& encoder, const Tokens& head_tokens, std::span<const Picture> sheets,
              std::span<const Tokens> clip_tokens, std::span<const Clip> clips, std::optional<Prefix> cached,
@@ -378,6 +421,8 @@ struct Rows {
   const std::int32_t* segments = nullptr;
   int clips = 0;
   const float2* rope = nullptr;
+  int cache_stride = 0;  // rows per head in the KV cache; 0 uses cached_rows
+  bool append_kv = false;
 };
 
 struct AttnCapture {
@@ -425,6 +470,8 @@ struct Span {
 struct VisionOut {
   __nv_bfloat16* merged = nullptr;
   std::array<__nv_bfloat16*, 4> deepstack = {};
+  const VisionTap* premerge_taps = nullptr;
+  int premerge_count = 0;
 };
 
 std::size_t vision_bytes(std::span<const Span> spans, const Config& cfg = Config::qwen3vl_32b());

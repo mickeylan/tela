@@ -17,14 +17,6 @@ using quant::check_int8_row_scales;
 using quant::parse_comfy_quant;
 using quant::verify_convrot_256;
 
-std::string join_key(std::string_view prefix, std::string_view suffix) {
-  std::string out;
-  out.reserve(prefix.size() + suffix.size());
-  out.append(prefix);
-  out.append(suffix);
-  return out;
-}
-
 void expect_bf16(const Safetensors& st, std::string_view name, std::initializer_list<std::int64_t> shape) {
   expect_tensor(st, name, Dtype::bf16, shape);
 }

@@ -15,7 +15,6 @@ double axis_omega(int axis, int pair) {
   const int dims[3] = {k_rope_axes[0], k_rope_axes[1], k_rope_axes[2]};
   const int d = dims[axis];
   const int pairs = d / 2;
-  // torch.linspace(0, (dim-2)/dim, steps=dim//2, dtype=float64)
   const double scale = pair == pairs - 1
                            ? static_cast<double>(d - 2) / static_cast<double>(d)
                            : (static_cast<double>(d - 2) / static_cast<double>(d)) *
@@ -26,7 +25,6 @@ double axis_omega(int axis, int pair) {
 }
 
 float bf16_round_value(float v) {
-  // Round float32 to nearest-even BF16, then return as float.
   std::uint32_t bits = 0;
   static_assert(sizeof(bits) == sizeof(float));
   std::memcpy(&bits, &v, sizeof(bits));
@@ -44,7 +42,6 @@ std::vector<float> simple_flux_sigmas(int steps, double shift) {
   if (!std::isfinite(shift)) throw std::invalid_argument("simple_flux_sigmas: shift must be finite");
   const float e = static_cast<float>(std::exp(shift));
   std::vector<float> full(k_sigma_grid);
-  // Comfy: t = arange(1, timesteps+1) / timesteps in float32, then flux shift.
   for (int i = 0; i < k_sigma_grid; ++i) {
     const float t = static_cast<float>(i + 1) / static_cast<float>(k_sigma_grid);
     const float shifted = 1.0f / t - 1.0f;
@@ -128,7 +125,6 @@ void build_t2i_rope(int text_rows, int lat_h, int lat_w, std::vector<float>& cos
     cw[static_cast<std::size_t>(r)] = v;
   }
   const int pos_time = text_rows;
-  // hh = arange(h) - (h - h//2) + 0.5*(h%2 - target_h%2); T2I target_h == h.
   const int h0 = lat_h - lat_h / 2;
   const int w0 = lat_w - lat_w / 2;
   for (int y = 0; y < lat_h; ++y) {
@@ -257,22 +253,6 @@ std::vector<float> normalize_latent(const float* denormalized, int latent_channe
   std::vector<float> out(k_latent_channels);
   for (int c = 0; c < k_latent_channels; ++c) out[static_cast<std::size_t>(c)] =
       (denormalized[c] - k_latent_mean[static_cast<std::size_t>(c)]) / k_latent_std[static_cast<std::size_t>(c)];
-  return out;
-}
-
-std::vector<float> euler_step(const float* x, const float* velocity, std::size_t count, float sigma, float next_sigma) {
-  if (!x || !velocity) throw std::invalid_argument("euler_step: null buffer");
-  std::vector<float> out(count);
-  if (sigma == 0.0f) {
-    std::copy(x, x + count, out.begin());
-    return out;
-  }
-  const float dt = next_sigma - sigma;
-  for (std::size_t i = 0; i < count; ++i) {
-    const float denoised = x[i] - velocity[i] * sigma;
-    const float d = (x[i] - denoised) / sigma;
-    out[i] = x[i] + d * dt;
-  }
   return out;
 }
 

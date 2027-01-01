@@ -76,8 +76,6 @@ inline constexpr std::array<float, k_latent_channels> k_latent_std = {
     3.8747f, 3.7608f, 3.5735f, 3.1490f, 3.7662f, 3.6746f, 3.4563f, 3.8161f,
 };
 
-// Comfy QwenImage21 cache node / 2.1 wrapper prompt template. Empty raw prompt is
-// replaced by a single space before formatting (prevent_empty_text=True).
 inline std::string format_prompt(std::string_view raw_prompt) {
   if (raw_prompt.starts_with("<|im_start|>")) return std::string(raw_prompt);
   std::string body = raw_prompt.empty() ? std::string(" ") : std::string(raw_prompt);
@@ -90,9 +88,6 @@ inline std::string format_prompt(std::string_view raw_prompt) {
   return out;
 }
 
-// Edit prompt template: Comfy QwenImage21Tokenizer inserts one <imageN> vision
-// block per reference before the prompt body. A raw prompt beginning with
-// <|im_start|> bypasses the template (Comfy skip_template semantics).
 inline std::string format_edit_prompt(std::string_view raw_prompt, int n_refs) {
   if (raw_prompt.starts_with("<|im_start|>")) return std::string(raw_prompt);
   std::string body = raw_prompt.empty() ? std::string(" ") : std::string(raw_prompt);
@@ -112,7 +107,6 @@ inline std::string format_edit_prompt(std::string_view raw_prompt, int n_refs) {
   return out;
 }
 
-// Wrapper keeps everything from the second <|im_start|> (the assistant role) onward.
 inline int find_assistant_cut(const std::vector<std::int32_t>& ids) {
   int seen = 0;
   for (std::size_t i = 0; i < ids.size(); ++i) {

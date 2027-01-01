@@ -14,7 +14,7 @@ struct Builder {
   std::vector<ExpectedTensor>& out;
 
   void add(std::string name, Dtype dtype, std::initializer_list<std::int64_t> shape) const {
-    out.push_back(ExpectedTensor{std::move(name), TensorDesc{dtype, std::vector<std::int64_t>(shape)}});
+    out.push_back(ExpectedTensor{std::move(name), TensorSpec{dtype, std::vector<std::int64_t>(shape)}});
   }
 
   void matrix(const std::string& base, std::int64_t rows, std::int64_t cols) const {
@@ -107,16 +107,16 @@ std::vector<ExpectedTensor> dit_expected() {
 }
 
 TensorLookup safetensors_lookup(const Safetensors& st) {
-  return [&st](std::string_view name) -> std::optional<TensorDesc> {
+  return [&st](std::string_view name) -> std::optional<TensorSpec> {
     if (!st.has(name)) return std::nullopt;
     const TensorView& v = st.at(name);
-    return TensorDesc{v.dtype, v.shape};
+    return TensorSpec{v.dtype, v.shape};
   };
 }
 
 std::optional<std::string> check_expected(const std::vector<ExpectedTensor>& expected, const TensorLookup& lookup) {
   for (const ExpectedTensor& e : expected) {
-    const std::optional<TensorDesc> got = lookup(e.name);
+    const std::optional<TensorSpec> got = lookup(e.name);
     if (!got) return "missing tensor " + e.name;
     if (got->dtype != e.desc.dtype)
       return e.name + ": dtype " + dtype_name(got->dtype) + ", expected " + dtype_name(e.desc.dtype);
@@ -128,7 +128,7 @@ std::optional<std::string> check_expected(const std::vector<ExpectedTensor>& exp
 
 std::optional<std::string> check_stored(const std::vector<StoredTensor>& expected, const TensorLookup& lookup) {
   for (const StoredTensor& e : expected) {
-    const std::optional<TensorDesc> got = lookup(e.name);
+    const std::optional<TensorSpec> got = lookup(e.name);
     if (!got) return "missing tensor " + e.name;
     if (got->dtype != e.dtype)
       return e.name + ": dtype " + dtype_name(got->dtype) + ", expected " + dtype_name(e.dtype);

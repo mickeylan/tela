@@ -24,7 +24,6 @@ void transpose_hwc_to_chw_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int
 void softmax_scaled_f32_to_bf16(const float* scores, __nv_bfloat16* p, int n, float scale, cudaStream_t stream);
 void postprocess_rgba_chw(const __nv_bfloat16* raw_hwc4, float* out_chw, int pixels, cudaStream_t stream);
 
-// Encoder kernels (WanVAE2.2 single-image path).
 void encode_input_rgba_hwc(const float* rgb_nhwc_f32, __nv_bfloat16* out_rgba_hwc, int pixels,
                            cudaStream_t stream);
 void im2col_3x3_stride2_zero_pad_hwc(const __nv_bfloat16* in, __nv_bfloat16* col, int h, int w, int channels,

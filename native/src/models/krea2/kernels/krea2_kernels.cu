@@ -349,7 +349,7 @@ __device__ __forceinline__ void stage_kv_tile_fa(std::uint16_t* dst, const std::
   tela::kernels::cp_async_commit();
 }
 
-__global__ void __launch_bounds__(k_fa_nt, 4)
+__global__ void __launch_bounds__(k_fa_nt, 3)
 attention_kernel(const std::uint16_t* __restrict__ q, const std::uint16_t* __restrict__ k,
                  const std::uint16_t* __restrict__ v, std::uint16_t* __restrict__ out,
                  const std::uint16_t* __restrict__ gate, int q_heads, int kv_heads, int seq, int causal) {

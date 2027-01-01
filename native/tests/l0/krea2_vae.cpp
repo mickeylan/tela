@@ -51,7 +51,7 @@ int main() {
           nhwc[(std::size_t(y) * lat + x) * 16 + c] = chw[(std::size_t(c) * lat + y) * lat + x];
 
     std::vector<float> got;
-    const auto rgb = dec.decode_nhwc(nhwc.data(), lat, lat, nullptr, &got);
+    const auto rgb = dec.decode(nhwc.data(), lat, lat, nullptr, &got);
     CHECK(got.size() == std::size_t(out) * out * 3);
     CHECK(rgb.size() == got.size());
 
