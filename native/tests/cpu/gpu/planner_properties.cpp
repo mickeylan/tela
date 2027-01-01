@@ -334,6 +334,113 @@ void test_partial_owned_and_uma_dual_byte_evictions() {
     const gpu::EvictionPlan ep = gpu::pick_evictions(pin_snap, stages, incoming, 0);
     require(!ep.fits && ep.stage_ids.empty(), "pin exhaustion must not evict non-pin host stages");
   }
+
+  // ResourceKind::pin exhaustion evicts pin-only and mixed (VRAM+pin) stages in role/cost order,
+  // skipping non-pin stages and pinned_required stages.
+  {
+    const gpu::Snapshot pin_snap{
+        .limits = {
+            {{gpu::ResourceKind::device, 0}, {.free_bytes = 20 * GiB, .owned_bytes = 4 * GiB}, true, false},
+            {{gpu::ResourceKind::ram, 0}, {.free_bytes = 32 * GiB, .owned_bytes = 10 * GiB}, true, false},
+            {{gpu::ResourceKind::pin, 0},
+             {.free_bytes = 256 * MiB, .owned_bytes = 6 * GiB, .cap_bytes = 8 * GiB},
+             true,
+             false},
+        },
+    };
+    const std::array<gpu::EvictableStage, 4> stages{{
+        {.stage_id = 1u, .role = gpu::StageRole::scratch, .vram_bytes = 1 * GiB, .host_bytes = 2 * GiB,
+         .reload_cost_ms = 0.0, .pinned_required = false, .pin_bytes = 0},
+        {.stage_id = 2u, .role = gpu::StageRole::aux_encoder, .vram_bytes = 0, .host_bytes = 0,
+         .reload_cost_ms = 5.0, .pinned_required = true, .pin_bytes = 2 * GiB},
+        {.stage_id = 3u, .role = gpu::StageRole::backbone_shadow, .vram_bytes = 0, .host_bytes = 0,
+         .reload_cost_ms = 100.0, .pinned_required = false, .pin_bytes = 2 * GiB},
+        {.stage_id = 4u, .role = gpu::StageRole::backbone_resident, .vram_bytes = 4 * GiB, .host_bytes = 0,
+         .reload_cost_ms = 500.0, .pinned_required = false, .pin_bytes = 4 * GiB},
+    }};
+    const std::array<gpu::PhaseCost, 1> incoming{{{gpu::Phase::encode, 0, {gpu::ResourceKind::pin, 0}, 2 * GiB, 0}}};
+    const gpu::EvictionPlan ep = gpu::pick_evictions(pin_snap, stages, incoming, 0);
+    require(ep.fits && ep.stage_ids.size() == 1 && ep.stage_ids[0] == 3u,
+            "pin-only stage evicted first to resolve ResourceKind::pin exhaustion");
+
+    const std::array<gpu::PhaseCost, 1> incoming_big{
+        {{gpu::Phase::encode, 0, {gpu::ResourceKind::pin, 0}, 4 * GiB, 0}}};
+    const gpu::EvictionPlan ep_big = gpu::pick_evictions(pin_snap, stages, incoming_big, 0);
+    require(ep_big.fits && ep_big.stage_ids.size() == 2 && ep_big.stage_ids[0] == 3u && ep_big.stage_ids[1] == 4u,
+            "pin exhaustion escalates to mixed VRAM+pin stage while skipping non-pin and pinned_required stages");
+  }
+}
+
+void test_make_phase_snapshot_uma_and_pin() {
+  os::HostCapacity hcap{};
+  hcap.memory.total_bytes = 64 * GiB;
+  hcap.memory.available_bytes = 12 * GiB;
+  hcap.memory.commit_available_bytes = 12 * GiB;
+  hcap.cgroup_available_bytes = 12 * GiB;
+
+  const gpu::Snapshot uma = gpu::make_phase_snapshot({
+      .device = 0,
+      .is_integrated = true,
+      .all_owned_vram = 10 * GiB,
+      .floor_vram = 1 * GiB,
+      .usable_vram = 11 * GiB,
+      .host_cap = hcap,
+      .process_rss_bytes = 12 * GiB,
+      .pinned_now_bytes = 2 * GiB,
+      .allow_pin = true,
+      .pin_free_bytes = 512 * MiB,
+  });
+
+  const auto find_lim = [&](const gpu::Snapshot& snap, gpu::Resource r) -> const gpu::Limit* {
+    const auto it = std::ranges::find(snap.limits, r, &gpu::Limit::resource);
+    return it != snap.limits.end() ? &*it : nullptr;
+  };
+  const gpu::Limit* ram = find_lim(uma, {gpu::ResourceKind::ram, 0});
+  const gpu::Limit* commit = find_lim(uma, {gpu::ResourceKind::commit, 0});
+  const gpu::Limit* cgroup = find_lim(uma, {gpu::ResourceKind::cgroup, 0});
+  const gpu::Limit* dev = find_lim(uma, {gpu::ResourceKind::device, 0});
+  const gpu::Limit* pin = find_lim(uma, {gpu::ResourceKind::pin, 0});
+  require(ram && commit && cgroup && dev && pin, "make_phase_snapshot populates ram/commit/cgroup/device/pin");
+  require(ram->account.owned_bytes == 12 * GiB && commit->account.owned_bytes == 12 * GiB &&
+              cgroup->account.owned_bytes == 12 * GiB,
+          "UMA snapshot accounts for all_owned_vram + pinned_now_bytes in ram/commit/cgroup owned_bytes");
+  require(dev->is_unified_memory && dev->account.owned_bytes == 10 * GiB, "UMA device limit carries owned VRAM");
+  require(pin->account.free_bytes == 512 * MiB && pin->account.owned_bytes == 2 * GiB,
+          "snapshot includes ResourceKind::pin free and owned bytes");
+
+  const std::array<gpu::EvictableStage, 2> stages{{
+      {.stage_id = 0u, .role = gpu::StageRole::scratch, .vram_bytes = 2 * GiB, .host_bytes = 0,
+       .reload_cost_ms = 0.0, .pinned_required = false, .pin_bytes = 0},
+      {.stage_id = 3u, .role = gpu::StageRole::backbone_resident, .vram_bytes = 8 * GiB, .host_bytes = 2 * GiB,
+       .reload_cost_ms = 500.0, .pinned_required = false, .pin_bytes = 2 * GiB},
+  }};
+  const std::array<gpu::PhaseCost, 1> need_vram{{{gpu::Phase::decode, 0, {gpu::ResourceKind::device, 0}, 3 * GiB, 0}}};
+  const gpu::EvictionPlan ep_uma = gpu::pick_evictions(uma, stages, need_vram, 0);
+  require(ep_uma.fits && ep_uma.fit.status == gpu::FitStatus::fits && !ep_uma.stage_ids.empty(),
+          "UMA phase snapshot is valid (not FitStatus::invalid) and evicts stages to satisfy decode VRAM");
+
+  const std::array<gpu::PhaseCost, 1> need_pin{{{gpu::Phase::encode, 0, {gpu::ResourceKind::pin, 0}, 2 * GiB, 0}}};
+  const gpu::EvictionPlan ep_pin = gpu::pick_evictions(uma, stages, need_pin, 0);
+  require(ep_pin.fits && ep_pin.stage_ids.size() == 1 && ep_pin.stage_ids[0] == 3u,
+          "phase snapshot resolves ResourceKind::pin exhaustion by evicting pinned stage");
+
+  const gpu::Snapshot discrete = gpu::make_phase_snapshot({
+      .device = 0,
+      .is_integrated = false,
+      .all_owned_vram = 10 * GiB,
+      .floor_vram = 1 * GiB,
+      .usable_vram = 11 * GiB,
+      .host_cap = hcap,
+      .process_rss_bytes = 4 * GiB,
+      .pinned_now_bytes = 2 * GiB,
+      .allow_pin = false,
+      .pin_free_bytes = 4 * GiB,
+  });
+  const gpu::Limit* d_ram = find_lim(discrete, {gpu::ResourceKind::ram, 0});
+  const gpu::Limit* d_pin = find_lim(discrete, {gpu::ResourceKind::pin, 0});
+  require(d_ram && d_ram->account.owned_bytes == 2 * GiB,
+          "discrete snapshot does not add VRAM into host RAM owned_bytes");
+  require(d_pin && d_pin->account.free_bytes == 0, "allow_pin=false zeroes pin free_bytes");
 }
 
 }  // namespace
@@ -342,6 +449,7 @@ int main() {
   return check::run("planner_properties", [] {
     test_overflow_and_invalid_guards();
     test_partial_owned_and_uma_dual_byte_evictions();
+    test_make_phase_snapshot_uma_and_pin();
     test_10k_property_fuzz();
   });
 }

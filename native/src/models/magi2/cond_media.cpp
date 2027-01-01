@@ -1,11 +1,13 @@
 #include "models/magi2/cond_media.h"
 
 #include "core/bf16.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/parse.h"
 #include "core/pinned_uploader.h"
+#include "gpu/memory_plan.h"
 #include "models/common/fit.h"
 #include "models/common/resample.h"
 #include "models/magi2/audio_vae.h"
@@ -21,7 +23,8 @@
 
 namespace tela::models::magi2 {
 
-CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& codec_arena, cudaStream_t stream) {
+CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& codec_arena, PinnedUploader& stage,
+                                          cudaStream_t stream) {
   TELA_CHECK(req.extras != nullptr && req.cfg != nullptr, "magi2 cond_media: null request config");
   const FamilyExtras& extras = *req.extras;
   const Config& cfg = *req.cfg;
@@ -43,18 +46,20 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
 
   auto enc_vae = wan_vae::Encoder::load(extras.video_vae, stream);
   CodecCleanup<wan_vae::Encoder> vae_cleanup{enc_vae.get(), &codec_arena, stream};
-  PinnedUploader stage("magi2_vae_enc_stage");
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
 
   auto encode_one_frame = [&](const std::vector<float>& rgb_chw, int h, int w) -> std::vector<float> {
-    const int enc_tile = std::max(h, w);
     const std::size_t rgb_bytes = rgb_chw.size() * sizeof(float);
     const std::size_t lh = static_cast<std::size_t>(h / k_vae_spatial_stride);
     const std::size_t lw = static_cast<std::size_t>(w / k_vae_spatial_stride);
     const std::size_t lat1_elems = static_cast<std::size_t>(cfg.video_in_channels) * lh * lw;
     const std::size_t lat1_bytes = lat1_elems * sizeof(float);
-    const std::size_t vae_ws = enc_vae->frame_scratch_bytes(h, w, enc_tile);
     const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
     const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat1_bytes, 256u));
+    const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), req.vram_cap_bytes, o_ws);
+    const int enc_tile = enc_vae->pick_frame_tile_px(h, w, avail);
+    const std::size_t vae_ws = enc_vae->frame_scratch_bytes(h, w, enc_tile);
     codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
     auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
     auto* d_lat1 = reinterpret_cast<float*>(codec_arena.at(o_lat));
@@ -68,7 +73,6 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
   };
 
   auto encode_rgb_clip = [&](const std::uint8_t* rgb_frames, int n_frames, int h, int w) -> std::vector<float> {
-    const int enc_tile = std::max(h, w);
     const std::size_t px = static_cast<std::size_t>(h) * static_cast<std::size_t>(w);
     const std::size_t rgb_elems = static_cast<std::size_t>(n_frames) * 3u * px;
     std::vector<float> rgb_tchw(rgb_elems);
@@ -84,9 +88,11 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     }
     const std::size_t rgb_bytes = rgb_elems * sizeof(float);
     const std::size_t lat_bytes = vid_elems * sizeof(float);
-    const std::size_t vae_ws = enc_vae->scratch_bytes(n_frames, h, w, false, enc_tile);
     const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
     const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
+    const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), req.vram_cap_bytes, o_ws);
+    const int enc_tile = enc_vae->pick_tile_px(n_frames, h, w, false, avail);
+    const std::size_t vae_ws = enc_vae->scratch_bytes(n_frames, h, w, false, enc_tile);
     codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
     auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
     auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
@@ -146,8 +152,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
   } else {
     if (req.has_canvas) {
       engine::check_file(extras.canvas, "canvas");
-      const std::string ext = parse::ascii_lower(parse::utf8_from_path(extras.canvas.extension()));
-      const bool is_img = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp");
+      const bool is_img = engine::classify_media_path(extras.canvas) == engine::MediaKind::image;
       if (is_img) {
         const engine::Picture pic = engine::read_picture(extras.canvas);
         const std::vector<float> lat1 = encode_fitted_frame(pic.rgb.data(), pic.width, pic.height);
@@ -179,7 +184,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     for (std::size_t pi = 0; pi < extras.pins.size(); ++pi) {
       const int p = extras.pins[pi];
       if (p < 0) continue;
-      const int lt = p / k_vae_temporal_stride;
+      const int lt = pin_frame_to_latent(p, req.lat_t);
       if (pi < req.ref_pics.size()) {
         const tela_picture& rp = req.ref_pics[pi];
         write_lat_slice(res.clean_vid, lt, encode_fitted_frame(rp.rgb, rp.width, rp.height));
@@ -245,15 +250,16 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
       const int ref_t = 1 + (pv.frames - 1) / k_vae_temporal_stride;
       const int ref_h = pv.height / k_vae_spatial_stride;
       const int ref_w = pv.width / k_vae_spatial_stride;
-      const int enc_tile = std::max(pv.height, pv.width);
       const std::size_t rgb_bytes = rgb_tchw.size() * sizeof(float);
       const std::size_t lat_elems =
           checked::mul(std::size_t(cfg.video_in_channels),
                        checked::mul(std::size_t(ref_t), checked::mul(std::size_t(ref_h), std::size_t(ref_w))));
       const std::size_t lat_bytes = lat_elems * sizeof(float);
-      const std::size_t vae_ws = enc_vae->scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
       const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
       const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
+      const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), req.vram_cap_bytes, o_ws);
+      const int enc_tile = enc_vae->pick_tile_px(pv.frames, pv.height, pv.width, false, avail);
+      const std::size_t vae_ws = enc_vae->scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
       codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
       auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
       auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
@@ -272,7 +278,8 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
 }
 
 ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inputs& in, int n_audio,
-                                      int audio_channels_dim, Arena& codec_arena, cudaStream_t stream) {
+                                      int audio_channels_dim, Arena& codec_arena, PinnedUploader& stage,
+                                      cudaStream_t stream) {
   constexpr int k_target_rate = tela::magi2::AudioVae::k_sample_rate;
   std::vector<float> planar_44k;
   int src_samples = 0;
@@ -335,7 +342,6 @@ ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inp
 
   auto enc_avae = tela::magi2::AudioVae::load_encoder(extras.audio_vae, extras.audio_latent_stats, stream);
   CodecCleanup<tela::magi2::AudioVae> aud_cleanup{enc_avae.get(), &codec_arena, stream};
-  PinnedUploader stage("magi2_audio_enc_stage");
   const std::size_t pcm_bytes = res.passthrough_pcm.size() * sizeof(float);
   const std::size_t lat_bytes = aud_elems * sizeof(float);
   const std::size_t ws_bytes = enc_avae->encode_scratch_bytes(target_samples);

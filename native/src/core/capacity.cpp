@@ -114,21 +114,29 @@ DeviceVramInfo query_vram_locked(int device) {
   return {free_b, total_b};
 }
 
-Reading sample_device(int device, std::size_t owned_bytes, bool is_uma) {
+struct DeviceSample {
+  Reading reading{};
+  std::size_t total_bytes = 0;
+};
+
+DeviceSample sample_device_detail(int device, std::size_t owned_bytes, bool is_uma) {
   const DeviceVramInfo info = query_vram_locked(device);
   const auto nvml_free = nvml_free_bytes(device);
   const std::size_t reported_free = nvml_free ? std::min(info.free_bytes, *nvml_free) : info.free_bytes;
   const std::size_t host_total = is_uma ? os::host_mem_info().total_bytes : 0;
-  return observe_device_reading(DeviceObservationInput{
-      .reported_free_bytes = reported_free,
+  return {
+      .reading = observe_device_reading(DeviceObservationInput{
+          .reported_free_bytes = reported_free,
+          .total_bytes = info.total_bytes,
+          .owned_bytes = owned_bytes,
+          .nvml_process_usage_bytes = process_usage_bytes(device),
+          .graph_pool_reserved_bytes = query_graph_pool_reserved_bytes(device),
+          .default_mempool_reserved_bytes = query_default_mempool_reserved_bytes(device),
+          .is_unified_memory = is_uma,
+          .host_total_ram_bytes = host_total,
+      }),
       .total_bytes = info.total_bytes,
-      .owned_bytes = owned_bytes,
-      .nvml_process_usage_bytes = process_usage_bytes(device),
-      .graph_pool_reserved_bytes = query_graph_pool_reserved_bytes(device),
-      .default_mempool_reserved_bytes = query_default_mempool_reserved_bytes(device),
-      .is_unified_memory = is_uma,
-      .host_total_ram_bytes = host_total,
-  });
+  };
 }
 
 std::vector<Limit> discover_resource(Resource r) {
@@ -137,7 +145,7 @@ std::vector<Limit> discover_resource(Resource r) {
   int integrated = 0;
   CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, r.id));
   const bool is_uma = integrated != 0;
-  const Reading dev = sample_device(r.id, 0, is_uma);
+  const Reading dev = sample_device_detail(r.id, 0, is_uma).reading;
   return {{{ResourceKind::device, r.id},
            Account{.free_bytes = dev.free_bytes, .cap_bytes = dev.cap_bytes, .observed_used_bytes = dev.used_bytes},
            true,
@@ -148,26 +156,49 @@ std::vector<Limit> discover_resource(Resource r) {
            false}};
 }
 
+std::optional<DeviceSample> refresh_device_pair(Ledger& ledger, int device) {
+  const Resource target{ResourceKind::device, device}, proc{ResourceKind::process, device};
+  if (ledger.ensure(target)) return std::nullopt;
+  std::optional<DeviceSample> sample;
+  ledger.refresh(
+      [&](const Limit& lim) -> std::optional<Reading> {
+        if (!sample) {
+          const bool is_uma = lim.resource.kind == ResourceKind::device ? lim.is_unified_memory
+                                                                        : is_unified_memory(lim.resource.id);
+          sample = sample_device_detail(lim.resource.id, lim.account.owned_bytes, is_uma);
+        }
+        if (lim.resource.kind == ResourceKind::device) return sample->reading;
+        if (lim.resource.kind == ResourceKind::process) {
+          return observe_process_reading(sample->reading.free_bytes, sample->reading.used_bytes);
+        }
+        return observe_host_memory(lim);
+      },
+      false, std::array{target, proc});
+  return sample;
+}
+
 struct DeviceDiscoverRegistrar {
   DeviceDiscoverRegistrar() noexcept { register_device_discover(discover_resource); }
 } const g_device_discover_registrar;
 
-std::size_t available_vram_bytes(int device, std::size_t floor_bytes, std::size_t cap_bytes, std::size_t owned_bytes,
+std::size_t available_vram_bytes(int device, std::size_t cap_bytes, std::size_t owned_bytes,
                                  std::size_t fixed_bytes = 0) {
   if (!os::has_cuda_driver()) throw std::runtime_error("no CUDA driver");
-  if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
+  if (device < 0) CUDA_CHECK(cudaGetDevice(&device));
   register_device_discover(discover_resource);
   auto& ledger = memory_ledger();
   const Resource target{ResourceKind::device, device}, proc{ResourceKind::process, device};
-  if (!ledger.ensure(target)) ledger.refresh(observe_memory, false, std::array{target, proc});
+  const std::optional<DeviceSample> sample = refresh_device_pair(ledger, device);
   const Account dev_acc = ledger.inspect(target)->account, proc_acc = ledger.inspect(proc)->account;
-  const std::size_t eff_floor = std::max(dev_acc.floor_bytes, floor_bytes);
-  std::size_t other_owned = vram::sat_sub(std::max(proc_acc.owned_bytes, proc_acc.observed_used_bytes), owned_bytes);
-  const std::size_t eff_cap =
-      proc_acc.cap_bytes ? (cap_bytes ? std::min(cap_bytes, *proc_acc.cap_bytes) : *proc_acc.cap_bytes) : cap_bytes;
-  if (eff_cap > 0) other_owned = std::max(other_owned, std::min(eff_floor, eff_cap));
-  return vram::usable_with_floor(vram::sat_add(dev_acc.free_bytes, owned_bytes), eff_floor, eff_cap, fixed_bytes,
-                                 other_owned);
+  return usable_device_vram_bytes(DeviceUsableInput{
+      .device_account = dev_acc,
+      .process_account = proc_acc,
+      .total_bytes = sample ? sample->total_bytes : dev_acc.cap_bytes.value_or(0),
+      .owned_bytes = owned_bytes,
+      .cap_bytes = cap_bytes,
+      .fixed_bytes = fixed_bytes,
+      .is_wddm = is_wddm_device(device),
+  });
 }
 
 }  // namespace
@@ -220,6 +251,12 @@ bool is_wddm_device(int device) noexcept {
 }
 
 os::HostBudget probe_host_budget(int device) noexcept {
+  os::HostCapacity cap{};
+  try {
+    cap = refresh_host_capacity();
+  } catch (...) {
+    cap = os::host_capacity();
+  }
   std::optional<std::size_t> dxgi;
   if (os::k_is_windows && os::has_cuda_driver()) {
     const int dev = resolve_dev(device, 0);
@@ -232,15 +269,17 @@ os::HostBudget probe_host_budget(int device) noexcept {
       (void)cudaGetLastError();
     }
   }
-  return os::probe_host_budget(!is_unified_memory(device), dxgi);
+  return build_live_host_budget(cap, &memory_ledger(), os::currently_pinned_bytes(), os::process_private_rss_bytes(),
+                                !is_unified_memory(device), dxgi, os::k_is_windows);
 }
 
 std::optional<Reading> observe_memory(const Limit& lim) {
   if (lim.resource.kind == ResourceKind::device) {
-    return sample_device(lim.resource.id, lim.account.owned_bytes, lim.is_unified_memory);
+    return sample_device_detail(lim.resource.id, lim.account.owned_bytes, lim.is_unified_memory).reading;
   }
   if (lim.resource.kind == ResourceKind::process) {
-    const Reading dev = sample_device(lim.resource.id, lim.account.owned_bytes, is_unified_memory(lim.resource.id));
+    const Reading dev =
+        sample_device_detail(lim.resource.id, lim.account.owned_bytes, is_unified_memory(lim.resource.id)).reading;
     return observe_process_reading(dev.free_bytes, dev.used_bytes);
   }
   return observe_host_memory(lim);
@@ -249,14 +288,9 @@ std::optional<Reading> observe_memory(const Limit& lim) {
 Ledger::Grant reserve_device_vram(int device, std::size_t bytes) {
   register_device_discover(discover_resource);
   auto& ledger = memory_ledger();
+  (void)refresh_device_pair(ledger, device);
   const std::array req{Amount{{ResourceKind::device, device}, bytes}};
-  try {
-    return ledger.reserve(req);
-  } catch (const Exhausted&) {
-    ledger.refresh(observe_memory, false,
-                   std::array{Resource{ResourceKind::device, device}, Resource{ResourceKind::process, device}});
-    return ledger.reserve(req);
-  }
+  return ledger.reserve(req);
 }
 
 }  // namespace tela::cuda
@@ -274,12 +308,7 @@ std::size_t headroom_bytes(int device) noexcept {
 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes) {
   if (!os::has_cuda_driver()) throw std::runtime_error("vram::usable_bytes: no CUDA driver");
-  int dev = device;
-  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
-  const cuda::DeviceVramInfo info = cuda::device_vram_info(dev);
-  const std::size_t raw = sat_add(info.free_bytes, owned_bytes);
-  const std::size_t floor_bytes = startup_floor_bytes(cuda::is_wddm_device(dev), raw, info.total_bytes);
-  return cuda::available_vram_bytes(dev, floor_bytes, cap_bytes, owned_bytes, fixed_bytes);
+  return cuda::available_vram_bytes(device, cap_bytes, owned_bytes, fixed_bytes);
 }
 
 }  // namespace tela::vram

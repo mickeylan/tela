@@ -1,8 +1,11 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/capacity.h"
 #include "core/cuda_raii.h"
+#include "core/pinned_uploader.h"
 #include "engine/media.h"
+#include "gpu/memory_plan.h"
 #include "models/magi2/config.h"
 #include "models/magi2/options.h"
 #include "models/magi2/schedule.h"
@@ -17,10 +20,6 @@
 #include <vector>
 
 namespace tela::models::magi2 {
-
-inline void ensure_arena(Arena& arena, std::size_t bytes) {
-  if (arena.capacity() < bytes) arena.resize(bytes);
-}
 
 template <class Codec>
 struct CodecCleanup {
@@ -63,6 +62,7 @@ struct CondVideoRequest {
   std::span<const std::uint8_t> pinned_lat_frames{};
   bool has_dub = false;
   bool has_canvas = false;
+  std::size_t vram_cap_bytes = 0;
 };
 
 struct CondVideoResult {
@@ -80,9 +80,11 @@ struct ForcedAudioResult {
   int passthrough_rate = 0;
 };
 
-CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& codec_arena, cudaStream_t stream);
+CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& codec_arena, PinnedUploader& stage,
+                                          cudaStream_t stream);
 
 ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inputs& in, int n_audio,
-                                      int audio_channels_dim, Arena& codec_arena, cudaStream_t stream);
+                                      int audio_channels_dim, Arena& codec_arena, PinnedUploader& stage,
+                                      cudaStream_t stream);
 
 }  // namespace tela::models::magi2

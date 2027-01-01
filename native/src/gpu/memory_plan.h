@@ -4,6 +4,7 @@
 #include "core/checked.h"
 #include "core/os.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -13,8 +14,30 @@
 
 namespace tela::vram {
 
+inline constexpr double k_default_pcie_gbps = 24.0;
+
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
                  std::span<const std::size_t> extra_block_bytes = {}) noexcept;
+
+template <class MeasureFn>
+int pick_spatial_tile(int h, int w, std::optional<std::size_t> avail_bytes, std::span<const int> candidates,
+                      MeasureFn&& measure_bytes) {
+  if (!avail_bytes.has_value() || h <= 0 || w <= 0 || candidates.empty()) return 0;
+  const int max_dim = std::max(h, w);
+  if (*avail_bytes > 0 && measure_bytes(0) <= *avail_bytes) return 0;
+
+  int best = 0;
+  int smallest = 0;
+  for (int tile : candidates) {
+    if (tile <= 0) continue;
+    if (smallest == 0 || tile < smallest) smallest = tile;
+    if (tile >= max_dim) continue;
+    if (*avail_bytes > 0 && tile > best && measure_bytes(tile) <= *avail_bytes) best = tile;
+  }
+  if (best > 0) return best;
+  if (smallest > 0 && smallest < max_dim) return smallest;
+  return 0;
+}
 
 struct RingPlan { int resident_layers = 0, ring_slots = 0; };
 
@@ -84,6 +107,7 @@ struct EvictableStage {
   std::size_t vram_bytes = 0, host_bytes = 0;
   double reload_cost_ms = 0.0;
   bool pinned_required = false;
+  std::size_t pin_bytes = 0;
 };
 
 struct EvictionPlan {
@@ -98,6 +122,19 @@ struct HostFitCredit {
   bool skip_ledger_refresh = false;
 };
 
+struct PhaseLimits {
+  int device = 0;
+  bool is_integrated = false;
+  std::size_t all_owned_vram = 0;
+  std::size_t floor_vram = 0;
+  std::size_t usable_vram = 0;
+  os::HostCapacity host_cap{};
+  std::size_t process_rss_bytes = 0;
+  std::size_t pinned_now_bytes = 0;
+  bool allow_pin = true;
+  std::size_t pin_free_bytes = 0;
+};
+
 [[nodiscard]] Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs);
 [[nodiscard]] EvictionPlan pick_evictions(const Snapshot& snapshot, std::span<const EvictableStage> stages,
                                           std::span<const PhaseCost> incoming_phase, int device_id = 0);
@@ -105,6 +142,7 @@ struct HostFitCredit {
 [[nodiscard]] Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_bytes = 0,
                                           std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,
                                           std::size_t process_rss_bytes = 0);
+[[nodiscard]] Snapshot make_phase_snapshot(const PhaseLimits& in);
 void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
                      std::size_t budget_cap_bytes = 0, const Snapshot* live_snapshot = nullptr,
                      std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,

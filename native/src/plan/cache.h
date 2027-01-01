@@ -88,6 +88,7 @@ class ReblockCache {
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
   std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
+  std::size_t vram_bytes() const noexcept { return dev_stage_.capacity(); }
   int device() const noexcept { return device_; }
   void sync() const;
   void release() noexcept;
@@ -108,6 +109,19 @@ class ReblockCache {
   int blocks_ = 0, sparse_ = 0, heads_ = 0;
   int prefetched_block_ = -1;
   bool d2h_pending_ = false;
+};
+
+struct TableStage {
+  std::unique_ptr<Pinned> buf;
+  gpu::Event done;
+  int device = -1;
+  mutable bool in_flight = false;
+
+  ~TableStage() noexcept;
+  std::size_t host_bytes() const noexcept;
+  void wait() const noexcept;
+  void release() noexcept;
+  void upload(void* dst, const void* src, std::size_t bytes, cudaStream_t stream);
 };
 
 }  // namespace tela::plan

@@ -61,9 +61,9 @@ fs::path build_mini_8layer_multimodal_checkpoint(const fs::path& dir) {
   const int kv_dim = kv_heads * head_dim;
 
   constexpr int v_depth = 2;
-  constexpr int v_hidden = 576;
-  constexpr int v_heads = 8;
-  constexpr int v_ffn = 576;
+  constexpr int v_hidden = 144;
+  constexpr int v_heads = 2;
+  constexpr int v_ffn = 288;
   constexpr int v_patch = 16;
   constexpr int v_tpatch = 2;
   constexpr int v_merge = 2;
@@ -287,11 +287,18 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
     std::printf("PASS qwen35 async_double_buffer tap_layers={0} (max_layer==0) bit-exact\n");
   }
 
-  enc->set_vram_budget(1u);
-  const auto out_sync_vram = enc->encode(req, ctx.stream.get());
-  TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
-  assert_bit_exact(out_resident, out_sync_vram);
-  std::printf("PASS qwen35 tight-VRAM fallback -> sync_single_slot bit-exact\n");
+  {
+    const tela::qwen35::EncodeRequest text_only_req{ids, tap_layers, false, {}, {}, {}, {}, nullptr};
+    enc->set_vram_budget(0u);
+    const auto out_text_resident = enc->encode(text_only_req, ctx.stream.get());
+    enc->set_vram_budget(1u);
+    const auto out_sync_vram = enc->encode(text_only_req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
+    assert_bit_exact(out_text_resident, out_sync_vram);
+    const std::string vis_err = ::check::error_of([&] { (void)enc->encode_vision(imgs, ctx.stream.get()); });
+    TELA_TEST_CHECK(vis_err.find("vision encoder requires") != std::string::npos);
+  }
+  std::printf("PASS qwen35 tight-VRAM fallback -> sync_single_slot bit-exact + vision honors vram_budget\n");
 
   {
     ::check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
@@ -300,9 +307,50 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
     const auto out_sync_pin = enc->encode(req, ctx.stream.get());
     TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
     assert_bit_exact(out_resident, out_sync_pin);
+    const auto vis_pageable = enc->encode_vision(imgs, ctx.stream.get());
+    TELA_TEST_CHECK(vis_pageable.rows > 0 && vis_pageable.dim == cfg.hidden);
+    // Warm streaming LM weights + mini vision tower fit together inside db_budget (no over-eviction).
+    TELA_TEST_CHECK(enc->vram_bytes() > 0u);
     enc->evict();
   }
-  std::printf("PASS qwen35 tight-pin fallback -> sync_single_slot bit-exact\n");
+  std::printf("PASS qwen35 tight-pin fallback -> sync_single_slot + pageable vision bit-exact\n");
+
+  {
+    const tela::qwen35::EncodeRequest text_only_req{ids, tap_layers, false, {}, {}, {}, {}, nullptr};
+    const std::size_t vis_evict_budget = calibrate_double_buffer_budget(dev, 4 * MiB, 5 * MiB);
+    enc->set_vram_budget(vis_evict_budget);
+    (void)enc->encode(text_only_req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->vram_bytes() > 0u);
+    const auto vis_after_warm = enc->encode_vision(imgs, ctx.stream.get());
+    TELA_TEST_CHECK(vis_after_warm.rows > 0 && vis_after_warm.dim == cfg.hidden);
+    TELA_TEST_EQ(enc->vram_bytes(), 0u);
+  }
+  std::printf("PASS qwen35 encode_vision evicts warm LM weights when vision exceeds remaining budget\n");
+
+  // Growing-sequence re-plan: resident weights must evict & downgrade to streaming when a longer sequence's
+  // scratch pushes weight_heap + scratch above the VRAM budget.
+  {
+    const std::vector<std::int32_t> long_ids(2048, 7);
+    const tela::qwen35::EncodeRequest long_req{long_ids, tap_layers, false, {}, {}, {}, {}, nullptr};
+    enc->evict();
+    enc->set_vram_budget(0u);
+    const auto out_long_ref = enc->encode(long_req, ctx.stream.get());
+    TELA_TEST_CHECK(!enc->is_streamed());
+    enc->evict();
+
+    const std::size_t tight_resident_floor = plan.total_layer_bytes + 4 * MiB;
+    const std::size_t tight_resident_ceil = plan.total_layer_bytes + 12 * MiB;
+    const std::size_t grow_budget = calibrate_double_buffer_budget(dev, tight_resident_floor, tight_resident_ceil);
+    enc->set_vram_budget(grow_budget);
+    const tela::qwen35::EncodeRequest short_req{ids, tap_layers, false, {}, {}, {}, {}, nullptr};
+    (void)enc->encode(short_req, ctx.stream.get());
+    TELA_TEST_CHECK(!enc->is_streamed());
+    const auto out_long_grow = enc->encode(long_req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->is_streamed());
+    assert_bit_exact(out_long_ref, out_long_grow);
+    enc->evict();
+  }
+  std::printf("PASS qwen35 growing-sequence re-plan downgrades resident -> streaming bit-exact\n");
 
   enc->set_vram_budget(db_budget);
   {

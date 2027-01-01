@@ -19,8 +19,30 @@ inline constexpr std::size_t k_w4a8_tile_path_count =
 static_assert(k_w4a8_tile_path_count == 2 && static_cast<std::size_t>(W4A8TilePath::m64_2stage) == 0);
 
 inline constexpr std::size_t k_w4a8_m128_3stage_smem_bytes = 49152;
+inline constexpr std::size_t k_w4a8_fused_dyn_smem_bytes = 36864;
+inline constexpr std::size_t k_w4a8_fused_smem_bytes = 38144;
+inline constexpr std::size_t k_w4a8_fused_min_l2_bytes = 32u * 1024u * 1024u;
 inline constexpr int k_w4a8_m128_tile_rows = 128;
 inline constexpr int k_w4a8_m128_min_k = 512;
+
+enum class W4A8FusedPath : std::uint8_t { none, preunpacked, direct_w4_down };
+inline constexpr std::size_t k_w4a8_fused_path_count =
+    static_cast<std::size_t>(W4A8FusedPath::direct_w4_down) + 1;
+static_assert(k_w4a8_fused_path_count == 3 && static_cast<std::size_t>(W4A8FusedPath::none) == 0);
+
+constexpr W4A8FusedPath pick_w4a8_fused_path(int inter, int cc, std::size_t smem_optin_bytes, std::size_t l2_bytes,
+                                             bool is_hoisted_w2, bool w2_is_sym_int4, std::uint8_t w2_bits,
+                                             int w2_group_size) noexcept {
+  if (cc < 80 || smem_optin_bytes < k_w4a8_fused_smem_bytes || l2_bytes < k_w4a8_fused_min_l2_bytes || inter <= 0 ||
+      (inter % 256) != 0) {
+    return W4A8FusedPath::none;
+  }
+  if (!is_hoisted_w2 && !w2_is_sym_int4 && w2_bits == 4 && w2_group_size >= 16 && (w2_group_size % 16) == 0 &&
+      (inter % w2_group_size) == 0) {
+    return W4A8FusedPath::direct_w4_down;
+  }
+  return W4A8FusedPath::preunpacked;
+}
 
 constexpr W4A8TilePath pick_w4a8_tile_path(int tokens, int top_k, int experts, int k_dim, int cc,
                                            std::size_t smem_optin_bytes,

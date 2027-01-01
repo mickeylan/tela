@@ -1,10 +1,13 @@
 #include "models/wan_vae/wan_vae.h"
 
 #include "core/arena.h"
+#include "core/blas.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/safetensors.h"
+#include "gpu/memory_plan.h"
 
 #include <algorithm>
 #include <cstring>
@@ -14,9 +17,7 @@
 namespace tela::wan_vae {
 namespace {
 
-constexpr int k_default_enc_tile_px = 512;
 constexpr int k_enc_tile_overlap_px = 64;
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 
 void run_downsample_time(nn::Ctx& c, const detail::ConvWeights& time_conv, const __nv_bfloat16* x, int frames, int h,
                          int w, __nv_bfloat16* out, CacheSlot* slot, bool run_time_conv, bool update_cache,
@@ -38,7 +39,7 @@ void run_downsample_time(nn::Ctx& c, const detail::ConvWeights& time_conv, const
   auto sc = c.scope();
   const int t_out = frames / 2;
   auto y_f32 = c.alloc<float>(t_out * hw, time_conv.c_out);
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
 
   TELA_CHECK(slot != nullptr && slot->kind == CacheKind::frames && slot->frames >= 1,
@@ -172,7 +173,7 @@ void encode_impl(nn::Ctx& c, const Config& cfg, const detail::EncoderWeights& w,
     TELA_CHECK(rgb_tchw != nullptr && latent_cthw != nullptr, "wan_vae::Encoder: null I/O buffer");
   }
 
-  const int eff_tile = tile_px > 0 ? tile_px : k_default_enc_tile_px;
+  const int eff_tile = tile_px > 0 ? tile_px : std::max(height, width);
   const detail::TileGrid grid = detail::build_tile_grid(height, width, eff_tile, k_enc_tile_overlap_px);
   const int lat_t = fresh ? (1 + (frames - 1) / k_temporal_ratio) : (frames / k_temporal_ratio);
   const int full_h_lat = height / k_spatial_ratio;
@@ -277,7 +278,37 @@ void Encoder::free_vram(cudaStream_t stream) {
 }
 
 bool Encoder::is_loaded() const noexcept { return impl_ && impl_->loaded; }
+std::size_t Encoder::vram_bytes() const noexcept { return impl_ ? impl_->weights_arena.capacity() : 0u; }
 const Config& Encoder::config() const noexcept { return impl_->cfg; }
+
+std::size_t Encoder::estimate_vram_bytes(const Config& cfg, int frames, int height, int width, bool stateless_frame,
+                                         int tile_px) {
+  detail::EncoderWeights w{};
+  const std::size_t w_bytes = detail::measure_encoder(cfg, w);
+  nn::Ctx m = nn::Ctx::measure();
+  encode_impl(m, cfg, w, 0, nullptr, frames, height, width, nullptr, nullptr, stateless_frame, tile_px, nullptr);
+  return vram::sat_add(w_bytes, m.total_bytes());
+}
+
+int Encoder::pick_tile_px(int frames, int height, int width, bool has_external_state,
+                          std::optional<std::size_t> avail_scratch_bytes) const {
+  TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
+  TELA_CHECK(frames > 0 && height > 0 && width > 0, "wan_vae::Encoder: invalid dimensions");
+  const std::size_t avail =
+      avail_scratch_bytes.has_value() ? *avail_scratch_bytes : vram::usable_bytes(impl_->device, 0, 0, 0);
+  return vram::pick_spatial_tile(
+      height, width, std::optional<std::size_t>{avail}, k_spatial_tile_candidates,
+      [&](int cand) { return scratch_bytes(frames, height, width, has_external_state, cand); });
+}
+
+int Encoder::pick_frame_tile_px(int height, int width, std::optional<std::size_t> avail_scratch_bytes) const {
+  TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");
+  TELA_CHECK(height > 0 && width > 0, "wan_vae::Encoder: invalid dimensions");
+  const std::size_t avail =
+      avail_scratch_bytes.has_value() ? *avail_scratch_bytes : vram::usable_bytes(impl_->device, 0, 0, 0);
+  return vram::pick_spatial_tile(height, width, std::optional<std::size_t>{avail}, k_spatial_tile_candidates,
+                                 [&](int cand) { return frame_scratch_bytes(height, width, cand); });
+}
 
 std::size_t Encoder::scratch_bytes(int frames, int height, int width, bool has_external_state, int tile_px) const {
   TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");

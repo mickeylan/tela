@@ -669,6 +669,90 @@ __global__ void __launch_bounds__(256, 1)
   }
 }
 
+// SM_90+ W4A4 via native s8 Tensor Cores: unpacks packed s4 A & B -> s8*16 in SMEM (d_s8 = 256 * d_s4).
+struct SmemEpiS8 {
+  alignas(128) __nv_bfloat16 buf[w4a8::detail::kBM * (w4a8::detail::kBN + 8)];
+};
+
+union SmemUnionS8 {
+  w4a8::detail::SmemMainT<3, true> main;
+  w4a8::detail::SmemSvd svd;
+  SmemEpiS8 epi;
+};
+
+constexpr std::size_t kSmemBytesS8 = sizeof(SmemUnionS8);
+static_assert(kSmemBytesS8 == 71936 && kSmemBytesS8 <= 101376);
+
+template <EpilogueKind Epilogue, int GroupSize, bool HasBias = false>
+__global__ void __launch_bounds__(w4a8::detail::kThreads, 1) gemm_int4_s8tc_kernel(Gemm256Args a) {
+  namespace w8 = w4a8::detail;
+  constexpr bool kDual = (Epilogue == EpilogueKind::DualSwiGLU);
+  extern __shared__ std::uint8_t smem_raw[];
+  SmemUnionS8& sm = *reinterpret_cast<SmemUnionS8*>(smem_raw);
+
+  const int n_half = a.N >> 1;
+  const int n_tiles = kDual ? ((n_half + 127) / 128) : ((a.N + w8::kBN - 1) / w8::kBN);
+  const int m_tiles = (a.M + w8::kBM - 1) / w8::kBM;
+  int tile_m = 0, tile_n = 0;
+  w8::map_cta(blockIdx.x, m_tiles, n_tiles, a.n_serpentine, tile_m, tile_n);
+  const std::uint32_t tm_tn = (static_cast<std::uint32_t>(tile_m) << 16) | static_cast<std::uint32_t>(tile_n);
+
+  float acc[4][8][4];
+  w8::run_mainloop<kDual, GroupSize, 3, true>(sm.main, a.q_x, a.s_x, a.q_w, a.w_scale, a.M, a.N, a.K, a.s_x_stride,
+                                              a.w_scale_stride, static_cast<int>(tm_tn >> 16) * w8::kBM,
+                                              static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : w8::kBN), acc);
+
+  const int bm = static_cast<int>(tm_tn >> 16) * w8::kBM;
+  const int bn = static_cast<int>(tm_tn & 0xffffu) * (kDual ? 128 : w8::kBN);
+  if (a.rank > 0 && a.lora_t != nullptr && a.lora_up != nullptr) {
+    if (a.rank == 32) w8::add_svd_r32<kDual>(smem_raw, a.lora_t, a.lora_up, a.M, a.N, bm, bn, acc);
+    else w8::add_svd_generic<kDual>(sm.svd, a.lora_t, a.lora_up, a.M, a.N, bm, bn, a.rank, acc);
+  }
+
+  const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<2>();
+  w8::store_epilogue_256<kDual, Epilogue == EpilogueKind::Gate, HasBias, false>(
+      sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
+}
+
+template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
+void dispatch_gemm_s8tc(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
+  namespace w8 = w4a8::detail;
+  const int m_tiles = (x.rows + w8::kBM - 1) / w8::kBM;
+  const int n_tiles =
+      (Epilogue == EpilogueKind::DualSwiGLU) ? (((w.rows / 2) + 127) / 128) : ((w.rows + w8::kBN - 1) / w8::kBN);
+  const int grid = m_tiles * n_tiles;
+  if (grid <= 0) return;
+  const int dev = configure_smem<gemm_int4_s8tc_kernel<Epilogue, GroupSize, HasBias>>(int(kSmemBytesS8));
+  Gemm256Args args{static_cast<const std::uint8_t*>(x.codes), x.group_scale, x.lora_t,
+                   static_cast<const std::uint8_t*>(w.codes), w.w_scale, w.lora_up, w.bias, y, gate,
+                   x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank,
+                   use_n_serpentine_swizzle(dev)};
+  gemm_int4_s8tc_kernel<Epilogue, GroupSize, HasBias><<<grid, w8::kThreads, kSmemBytesS8, stream>>>(args);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+enum class GemmPath : std::uint8_t {
+  s4_g64,
+  s4_g128,
+  s4_g256_small,
+  s4_g256,
+  s8tc_g64,
+  s8tc_g128,
+  s8tc_g256,
+};
+
+GemmPath pick_gemm_path(int grp, int cc, int smem_optin) noexcept {
+  // Native s4 Tensor Cores were removed on sm_90+ (ptxas emulates mma.s4 at ~85 TOPS); route via s8 TC (~700+ TOPS).
+  if (cc >= 90 && smem_optin >= int(kSmemBytesS8)) {
+    if (grp == 256) return GemmPath::s8tc_g256;
+    if (grp == 128) return GemmPath::s8tc_g128;
+    return GemmPath::s8tc_g64;
+  }
+  if (grp == 256) return smem_optin < int(kSmemBytes256) ? GemmPath::s4_g256_small : GemmPath::s4_g256;
+  if (grp == 128) return GemmPath::s4_g128;
+  return GemmPath::s4_g64;
+}
+
 template <EpilogueKind Epilogue, bool HasBias>
 void dispatch_gemm_256(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
   const int dev = configure_smem<gemm_int4_g256_kernel<Epilogue, HasBias>>(int(kSmemBytes256));
@@ -720,15 +804,16 @@ void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, c
     return;
   }
   const int grp = validate_gemm_args<Epilogue>(x, w, "int4 gemm");
+  const GemmPath path = pick_gemm_path(grp, kernels::device_cc(), kernels::device_smem_per_block_optin());
   auto run_bias = [&]<bool HasBias>() {
-    if (grp == 256) {
-      if (kernels::device_smem_per_block_optin() < int(kSmemBytes256))
-        dispatch_gemm_impl<Epilogue, 256, HasBias>(x, w, y, gate, stream);
-      else dispatch_gemm_256<Epilogue, HasBias>(x, w, y, gate, stream);
-    } else if (grp == 128) {
-      dispatch_gemm_impl<Epilogue, 128, HasBias>(x, w, y, gate, stream);
-    } else {
-      dispatch_gemm_impl<Epilogue, 64, HasBias>(x, w, y, gate, stream);
+    switch (path) {
+      case GemmPath::s4_g64: dispatch_gemm_impl<Epilogue, 64, HasBias>(x, w, y, gate, stream); break;
+      case GemmPath::s4_g128: dispatch_gemm_impl<Epilogue, 128, HasBias>(x, w, y, gate, stream); break;
+      case GemmPath::s4_g256_small: dispatch_gemm_impl<Epilogue, 256, HasBias>(x, w, y, gate, stream); break;
+      case GemmPath::s4_g256: dispatch_gemm_256<Epilogue, HasBias>(x, w, y, gate, stream); break;
+      case GemmPath::s8tc_g64: dispatch_gemm_s8tc<Epilogue, 64, HasBias>(x, w, y, gate, stream); break;
+      case GemmPath::s8tc_g128: dispatch_gemm_s8tc<Epilogue, 128, HasBias>(x, w, y, gate, stream); break;
+      case GemmPath::s8tc_g256: dispatch_gemm_s8tc<Epilogue, 256, HasBias>(x, w, y, gate, stream); break;
     }
   };
   if constexpr (Epilogue != EpilogueKind::DualSwiGLU) {

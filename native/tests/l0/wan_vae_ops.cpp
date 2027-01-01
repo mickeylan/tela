@@ -1,4 +1,5 @@
 #include "common/test_support.h"
+#include "common/wan_vae_fixtures.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "models/wan_vae/wan_vae.h"
@@ -278,21 +279,29 @@ void test_avg_down_and_dup_up_and_nearest(Rng& rng, cudaStream_t stream) {
     }
   }
 
-  constexpr int nf = 2, nh = 5, nw = 7, nc = 12;
-  const auto nx_h = test_gpu::rand_bf16_g4(rng, sz(nf * nh * nw, nc), 0.8);
-  const DeviceBuf<__nv_bfloat16> nx_d(nx_h);
-  DeviceBuf<__nv_bfloat16> ny_d(sz(nf * (nh * 2) * (nw * 2), nc));
-  ops::nearest_up_2d(nx_d.ptr, ny_d.ptr, nf, nh, nw, nc, stream);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-  const auto ny_h = ny_d.download(stream);
-  for (int t = 0; t < nf; ++t)
-    for (int y = 0; y < nh * 2; ++y)
-      for (int x = 0; x < nw * 2; ++x)
-        for (int c = 0; c < nc; ++c) {
-          const std::size_t si = ((std::size_t(t) * nh + (y >> 1)) * nw + (x >> 1)) * nc + c;
-          const std::size_t di = ((std::size_t(t) * (nh * 2) + y) * (nw * 2) + x) * nc + c;
-          require(check::scalar_f64(ny_h[di]) == check::scalar_f64(nx_h[si]), "wan_vae nearest_up_2d mismatch");
-        }
+  constexpr int nf = 2, nh = 5, nw = 7;
+  auto verify_nearest = [&](int nc, int ptr_offset) {
+    const std::size_t in_elems = sz(nf * nh * nw, nc);
+    const std::size_t out_elems = sz(nf * (nh * 2) * (nw * 2), nc);
+    const auto nx_h = test_gpu::rand_bf16_g4(rng, in_elems + std::size_t(ptr_offset), 0.8);
+    const DeviceBuf<__nv_bfloat16> nx_d(nx_h);
+    DeviceBuf<__nv_bfloat16> ny_d(out_elems + std::size_t(ptr_offset));
+    ops::nearest_up_2d(nx_d.ptr + ptr_offset, ny_d.ptr + ptr_offset, nf, nh, nw, nc, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto ny_h = ny_d.download(stream);
+    for (int t = 0; t < nf; ++t)
+      for (int y = 0; y < nh * 2; ++y)
+        for (int x = 0; x < nw * 2; ++x)
+          for (int c = 0; c < nc; ++c) {
+            const std::size_t si = ((std::size_t(t) * nh + (y >> 1)) * nw + (x >> 1)) * nc + c;
+            const std::size_t di = ((std::size_t(t) * (nh * 2) + y) * (nw * 2) + x) * nc + c;
+            require(check::scalar_f64(ny_h[di + std::size_t(ptr_offset)]) ==
+                        check::scalar_f64(nx_h[si + std::size_t(ptr_offset)]),
+                    "wan_vae nearest_up_2d mismatch");
+          }
+  };
+  for (int nc : {8, 12, 16, 64, 128, 256}) verify_nearest(nc, 0);
+  verify_nearest(64, 1);  // unaligned pointer exercises scalar fallback
 }
 
 void test_softmax_and_latents(Rng& rng, cudaStream_t stream) {
@@ -337,6 +346,72 @@ void test_softmax_and_latents(Rng& rng, cudaStream_t stream) {
   check_bf16_close(denorm_d.download(stream), expected_mu, 0.015, 0.015, "wan_vae normalize/denormalize_latent");
 }
 
+void test_vram_tile_picker(Rng& rng, cudaStream_t stream) {
+  const check::ScratchDir tmp("tela_wan_vae_tile_picker");
+  const auto enc_path = tmp.dir / "tiny_enc.safetensors";
+  const auto dec_path = tmp.dir / "tiny_dec.safetensors";
+  wan_synth::write_wan_encoder(enc_path, 48, 8, rng);
+  wan_synth::write_wan_decoder(dec_path, 48, 8, false, false, rng);
+
+  auto enc = Encoder::load(enc_path, stream);
+  auto dec = Decoder::load(dec_path, stream);
+  require(enc->vram_bytes() > 0 && dec->vram_bytes() > 0, "wan_vae vram_bytes must be positive after load");
+
+  constexpr int full_h = 1024;
+  constexpr int full_w = 1024;
+  constexpr int lat_h = full_h / k_spatial_ratio;
+  constexpr int lat_w = full_w / k_spatial_ratio;
+
+  const std::size_t enc_untiled = enc->scratch_bytes(5, full_h, full_w, false, 0);
+  const std::size_t enc_512 = enc->scratch_bytes(5, full_h, full_w, false, 512);
+  const std::size_t enc_384 = enc->scratch_bytes(5, full_h, full_w, false, 384);
+  const std::size_t enc_128 = enc->scratch_bytes(5, full_h, full_w, false, 128);
+  require(enc_untiled > enc_512 && enc_512 > enc_384 && enc_384 > enc_128,
+          "wan_vae encoder scratch_bytes must decrease monotonically with smaller tile_px");
+  require(enc->pick_tile_px(5, full_h, full_w, false, enc_untiled) == 0,
+          "wan_vae encoder picks untiled (0) when untiled fits");
+  require(enc->pick_tile_px(5, full_h, full_w, false, enc_512) == 512,
+          "wan_vae encoder picks 512 when untiled exceeds budget");
+  require(enc->pick_tile_px(5, full_h, full_w, false, enc_384) == 384,
+          "wan_vae encoder picks 384 when 512 exceeds budget");
+  require(enc->pick_tile_px(5, full_h, full_w, false, std::size_t{0}) == 128,
+          "wan_vae encoder picks smallest candidate (128) when avail == 0 (never untiled)");
+
+  const std::size_t frame_untiled = enc->frame_scratch_bytes(full_h, full_w, 0);
+  const std::size_t frame_256 = enc->frame_scratch_bytes(full_h, full_w, 256);
+  require(frame_untiled > frame_256, "wan_vae encoder frame_scratch_bytes shrinks with tile_px");
+  require(enc->pick_frame_tile_px(full_h, full_w, frame_untiled) == 0,
+          "wan_vae encoder frame picks untiled (0) when full frame fits");
+  require(enc->pick_frame_tile_px(full_h, full_w, frame_256) == 256,
+          "wan_vae encoder frame picks 256 when budget matches 256");
+  require(enc->pick_frame_tile_px(full_h, full_w, std::size_t{0}) == 128,
+          "wan_vae encoder frame picks 128 when avail == 0");
+
+  const std::size_t dec_untiled = dec->scratch_bytes(2, lat_h, lat_w, false, 0);
+  const std::size_t dec_512 = dec->scratch_bytes(2, lat_h, lat_w, false, 512);
+  const std::size_t dec_384 = dec->scratch_bytes(2, lat_h, lat_w, false, 384);
+  const std::size_t dec_128 = dec->scratch_bytes(2, lat_h, lat_w, false, 128);
+  require(dec_untiled > dec_512 && dec_512 > dec_384 && dec_384 > dec_128,
+          "wan_vae decoder scratch_bytes must decrease monotonically with smaller tile_px");
+  require(dec->pick_tile_px(2, lat_h, lat_w, false, dec_untiled) == 0,
+          "wan_vae decoder picks untiled (0) when full frame fits");
+  require(dec->pick_tile_px(2, lat_h, lat_w, false, dec_512) == 512,
+          "wan_vae decoder picks 512 when untiled exceeds budget");
+  require(dec->pick_tile_px(2, lat_h, lat_w, false, dec_384) == 384,
+          "wan_vae decoder picks 384 when 512 exceeds budget");
+  require(dec->pick_tile_px(2, lat_h, lat_w, false, std::size_t{0}) == 128,
+          "wan_vae decoder picks 128 when avail == 0 (never untiled)");
+
+  require(enc->pick_tile_px(5, 256, 256, false, std::nullopt) == 0,
+          "wan_vae encoder live VRAM probe picks untiled on 256x256");
+  require(dec->pick_tile_px(2, 16, 16, false, std::nullopt) == 0,
+          "wan_vae decoder live VRAM probe picks untiled on 256x256");
+
+  enc->free_vram(stream);
+  dec->free_vram(stream);
+  require(enc->vram_bytes() == 0 && dec->vram_bytes() == 0, "wan_vae vram_bytes == 0 after free_vram");
+}
+
 }  // namespace
 
 int main() {
@@ -349,7 +424,8 @@ int main() {
     test_bias_and_interleave(rng, stream.get());
     test_avg_down_and_dup_up_and_nearest(rng, stream.get());
     test_softmax_and_latents(rng, stream.get());
+    test_vram_tile_picker(rng, stream.get());
     vram.check_clean("wan_vae_ops");
-    std::printf("PASS wan_vae_ops: all 12 Wan VAE GPU kernels verified against FP64 oracle\n");
+    std::printf("PASS wan_vae_ops: all 12 Wan VAE GPU kernels + VRAM tile picker verified\n");
   });
 }

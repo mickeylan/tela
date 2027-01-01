@@ -130,18 +130,8 @@ void SeedVr2Dit::release_vram() noexcept {
   single_ring_slot_ = false;
 }
 
-void SeedVr2Dit::ensure_restored(cudaStream_t stream) {
-  if (!parked_ && (resident_blocks_ == 0 || !heap_.is_parked())) return;
-  clear_graph_cache();
-  quant::restore_block_heap(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_slots_,
-                            ring_pieces_, stream);
-  parked_ = false;
-  weights_hash_ = quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch_.depth),
-                                             static_cast<std::uint64_t>(arch_.dim),
-                                             static_cast<std::uint64_t>(arch_.mm_layers),
-                                             static_cast<std::uint64_t>(arch_.weight_format),
-                                             reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
-                                             heap_.base_address(), static_cast<std::uint64_t>(resident_blocks_)});
+void SeedVr2Dit::ensure_restored(std::size_t vram_budget_bytes, cudaStream_t stream) {
+  if (is_parked()) rebudget(vram_budget_bytes, stream);
 }
 
 void SeedVr2Dit::ensure_scratch(std::size_t bytes) {
@@ -385,7 +375,7 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
                (w_lat % 2) == 0,
            "seedvr2 dit::forward: invalid args");
   gpu::DeviceGuard dg(device_);
-  ensure_restored(stream);
+  ensure_restored(vram_budget_bytes, stream);
 
   const int txt_len = negative_cond ? arch_.neg_txt_len : arch_.pos_txt_len;
   const __nv_bfloat16* txt_src = negative_cond ? fixed_.neg_cond : fixed_.pos_cond;

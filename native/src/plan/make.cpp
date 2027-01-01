@@ -7,12 +7,14 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/ring.h"
+#include "core/scope_guard.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/reuse.h"
 #include "plan/cache.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -24,22 +26,33 @@ struct AdaptiveBoundary {
   std::unique_ptr<Pinned> h_step1, h_step2;
   std::size_t bytes = 0;
 
+  std::size_t host_bytes() const noexcept {
+    return (h_step1 ? h_step1->size() : 0u) + (h_step2 ? h_step2->size() : 0u);
+  }
+
   void release() noexcept {
     h_step1.reset();
     h_step2.reset();
     bytes = 0;
   }
 
+  void release_synced(int device, cudaStream_t compute) noexcept {
+    if (compute && (h_step1 || h_step2)) {
+      const gpu::NothrowDeviceGuard dg(device);
+      gpu::drain_teardown(compute);
+    }
+    release();
+  }
+
   void prepare(std::size_t boundary_bytes, std::size_t copy_bytes, int device, cudaStream_t compute) {
     bytes = 0;
-    if (boundary_bytes == 0) return;
+    if (boundary_bytes == 0) {
+      release_synced(device, compute);
+      return;
+    }
     const std::size_t owned = (h_step1 ? h_step1->size() : 0) + (h_step2 ? h_step2->size() : 0);
     if (2 * boundary_bytes > host_pin_budget_bytes(owned, device)) {
-      if (compute && (h_step1 || h_step2)) {
-        const gpu::DeviceGuard dg(device);
-        gpu::sync_setup(compute);
-      }
-      release();
+      release_synced(device, compute);
       return;
     }
     const bool need_h1 = !h_step1 || h_step1->size() < boundary_bytes;
@@ -63,9 +76,58 @@ struct AdaptiveBoundary {
   }
 };
 
-namespace {
+TableStage::~TableStage() noexcept { release(); }
 
-constexpr double k_ref_cache_auto_ratio = 0.35;
+std::size_t TableStage::host_bytes() const noexcept { return (buf && buf->is_pinned()) ? buf->size() : 0u; }
+
+void TableStage::wait() const noexcept {
+  if (!in_flight || !done) return;
+  const gpu::NothrowDeviceGuard dg(device);
+  gpu::drain_teardown(done);
+  in_flight = false;
+}
+
+void TableStage::release() noexcept {
+  wait();
+  const gpu::NothrowDeviceGuard dg(device);
+  done.reset();
+  buf.reset();
+  device = -1;
+}
+
+void TableStage::upload(void* dst, const void* src, std::size_t bytes, cudaStream_t stream) {
+  if (bytes == 0) return;
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (in_flight && done) {
+    const gpu::DeviceGuard dg(device);
+    gpu::sync_stage(done);
+    in_flight = false;
+  }
+  if (device != dev) {
+    release();
+    device = dev;
+  }
+  if (!buf || buf->size() < bytes) {
+    buf.reset();
+    buf = try_pin(bytes, os::host_pin_headroom_bytes());
+    if (buf && !buf->is_pinned()) buf.reset();
+  }
+  if (buf && buf->is_pinned()) {
+    std::memcpy(buf->data(), src, bytes);
+    if (!done) done = gpu::Event::create();
+    CUDA_CHECK(cudaMemcpyAsync(dst, buf->data(), bytes, cudaMemcpyHostToDevice, stream));
+    ScopeGuard drain_on_err([stream] { gpu::drain_teardown(stream); });
+    done.record(stream);
+    in_flight = true;
+    drain_on_err.dismiss();
+    return;
+  }
+  CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+}
+
+namespace {
 
 bool spark_rows_in_range(const plan::Layout& layout) {
   return spark::sparse_rows(layout) >= attn::k_spark_min_sparse_rows &&
@@ -230,7 +292,7 @@ attn::Rows decide_rows(const Settings& settings, const Position& at) {
 }
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
-                      bool have_prev2, int consec_skips, float last_audio_rel_l1, bool check_audio) {
+                      bool have_prev2, int consec_skips, float last_audio_rel_l1, AudioSkipMode audio_mode) {
   if (steps < 5) return false;
   if (settings.reuse_blocks != 0 && step == settings.reuse_anchor) return false;
   if (ref_cache_is_full_step(settings, step, steps)) return false;
@@ -239,15 +301,17 @@ bool should_skip_step(const Settings& settings, int step, int steps, float last_
     if (step < warmup || step >= steps - cooldown || consec_skips >= 2 || !have_metric) return false;
     if (settings.step_cache == StepCache::taylor && !have_prev2) return false;
     if (settings.step_cache != StepCache::tea && settings.step_cache != StepCache::taylor) return false;
-    return last_rel_l1 <= settings.tea_threshold && (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
+    const bool check_long = (audio_mode != AudioSkipMode::off);
+    return last_rel_l1 <= settings.tea_threshold && (!check_long || last_audio_rel_l1 <= settings.tea_threshold);
   }
   if (step < 3 || step >= steps - 1 || consec_skips > 0) return false;
+  const bool check_short = (audio_mode == AudioSkipMode::all_runs);
   if (settings.step_cache == StepCache::tea)
     return have_metric && last_rel_l1 <= settings.tea_threshold &&
-           (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
+           (!check_short || last_audio_rel_l1 <= settings.tea_threshold);
   if (settings.step_cache == StepCache::taylor)
     return have_prev2 && step == steps - 2 &&
-           (!check_audio || (have_metric && last_audio_rel_l1 <= settings.tea_threshold));
+           (!check_short || (have_metric && last_audio_rel_l1 <= settings.tea_threshold));
   return false;
 }
 
@@ -269,6 +333,7 @@ void close(Resources& resources) {
   resources.cache.reset();
   resources.adaptive_boundaries.reset();
   resources.reblock_cache.reset();
+  resources.table_stage.reset();
   resources.step_cache = {};
 }
 
@@ -277,11 +342,26 @@ void release_caches(Resources& resources) {
   if (resources.cache) resources.cache->release();
   if (resources.reblock_cache) resources.reblock_cache->release();
   if (resources.adaptive_boundaries) resources.adaptive_boundaries->release();
+  if (resources.table_stage) resources.table_stage->release();
 }
 
 void sync(const Resources& resources) {
   if (resources.cache) resources.cache->sync();
   if (resources.reblock_cache) resources.reblock_cache->sync();
+  if (resources.table_stage) resources.table_stage->wait();
+}
+
+std::size_t host_bytes(const Resources& resources) noexcept {
+  std::size_t total = 0;
+  if (resources.cache) total += resources.cache->host_bytes();
+  if (resources.adaptive_boundaries) total += resources.adaptive_boundaries->host_bytes();
+  if (resources.reblock_cache) total += resources.reblock_cache->host_bytes();
+  if (resources.table_stage) total += resources.table_stage->host_bytes();
+  return total;
+}
+
+std::size_t vram_bytes(const Resources& resources) noexcept {
+  return resources.reblock_cache ? resources.reblock_cache->vram_bytes() : 0u;
 }
 
 std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, const ModelDims& dims) {
@@ -327,19 +407,29 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   if (reusable > 0 && dims.head_dim != attn::k_head_dim)
     throw std::runtime_error("plan::begin: reuse requires head_dim == 128, got " + std::to_string(dims.head_dim));
   const std::vector<std::int32_t> tables = dense::order(layout, dims.heads);
-  CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+  if (!tables.empty()) {
+    if (!resources.table_stage) resources.table_stage = std::make_unique<TableStage>();
+    resources.table_stage->upload(state, tables.data(), tables.size() * sizeof(std::int32_t), stream);
+  }
   std::size_t used = dense_state_bytes(layout, dims.heads);
   const bool ref_active = ref_cache_active(settings, layout);
   const bool active_samples_only = use_active_spark_samples(settings, layout, dims.blocks);
   if (check_spark_eligible(settings, layout)) {
-    spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only);
+    if (!resources.table_stage) resources.table_stage = std::make_unique<TableStage>();
+    spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only,
+                 resources.table_stage.get());
     if (prepare_reblock && settings.reblock_reuse) {
       if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
       resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
     }
     used += spark::state_bytes(layout, dims.heads);
   }
-  if (reusable <= 0) return;
+  if (reusable <= 0) {
+    if (resources.adaptive_boundaries) {
+      resources.adaptive_boundaries->release_synced(resources.cache ? resources.cache->device() : 0, stream);
+    }
+    return;
+  }
   if (!resources.cache) throw std::runtime_error("plan::begin: reuse enabled without an open ReuseCache");
   resources.cache->prepare(max_blocks, reusable, eff_kv_heads, dims.head_dim, eff_boundary_dim,
                            static_cast<char*>(state) + round_up(used, 256), stream);
@@ -351,7 +441,7 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
         std::size_t(reusable) * std::size_t(eff_boundary_dim) * sizeof(__nv_bfloat16), resources.cache->device(),
         stream);
   } else if (resources.adaptive_boundaries) {
-    resources.adaptive_boundaries->bytes = 0;
+    resources.adaptive_boundaries->release_synced(resources.cache->device(), stream);
   }
 }
 

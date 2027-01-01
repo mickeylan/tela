@@ -140,6 +140,7 @@ bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
 
 bool is_vram_res(ResourceKind k) noexcept { return k == ResourceKind::device || k == ResourceKind::process; }
 bool is_host_res(ResourceKind k) noexcept { return k == ResourceKind::ram || k == ResourceKind::commit || k == ResourceKind::cgroup; }
+bool is_pin_res(ResourceKind k) noexcept { return k == ResourceKind::pin; }
 
 void release_stage(Snapshot& snap, const EvictableStage& stage, int dev_id, std::uint64_t& seq) {
   auto drop = [&](Resource res, std::size_t bytes) {
@@ -171,6 +172,7 @@ void release_stage(Snapshot& snap, const EvictableStage& stage, int dev_id, std:
   };
   drop({ResourceKind::device, dev_id}, stage.vram_bytes);
   for (ResourceKind rk : {ResourceKind::ram, ResourceKind::commit, ResourceKind::cgroup}) drop({rk, 0}, stage.host_bytes);
+  drop({ResourceKind::pin, 0}, stage.pin_bytes);
 }
 
 }  // namespace
@@ -208,7 +210,7 @@ EvictionPlan pick_evictions(const Snapshot& snapshot, std::span<const EvictableS
   std::vector<const EvictableStage*> cands;
   cands.reserve(stages.size());
   for (const EvictableStage& s : stages)
-    if (!s.pinned_required && (s.vram_bytes > 0 || s.host_bytes > 0)) cands.push_back(&s);
+    if (!s.pinned_required && (s.vram_bytes > 0 || s.host_bytes > 0 || s.pin_bytes > 0)) cands.push_back(&s);
   std::ranges::sort(cands, [](const EvictableStage* a, const EvictableStage* b) {
     if (a->role != b->role) return a->role < b->role;
     if (a->reload_cost_ms != b->reload_cost_ms) return a->reload_cost_ms < b->reload_cost_ms;
@@ -221,7 +223,8 @@ EvictionPlan pick_evictions(const Snapshot& snapshot, std::span<const EvictableS
   for (const EvictableStage* st : cands) {
     const ResourceKind b = out.fit.resource.kind;
     if (!((is_vram_res(b) && st->vram_bytes > 0) ||
-          (is_host_res(b) && (st->host_bytes > 0 || (unified && st->vram_bytes > 0)))))
+          (is_host_res(b) && (st->host_bytes > 0 || (unified && st->vram_bytes > 0))) ||
+          (is_pin_res(b) && st->pin_bytes > 0)))
       continue;
     release_stage(working, *st, device_id, seq);
     out.stage_ids.push_back(st->stage_id);
@@ -249,6 +252,32 @@ Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_b
   snap.limits.push_back({{ResourceKind::commit, 0}, {.free_bytes = mem.commit_available_bytes, .floor_bytes = reserve, .cap_bytes = cap_eff, .observed_used_bytes = process_rss_bytes}, true, false});
   if (cgroup_avail_bytes)
     snap.limits.push_back({{ResourceKind::cgroup, 0}, {.free_bytes = *cgroup_avail_bytes, .floor_bytes = reserve}, true, false});
+  return snap;
+}
+
+Snapshot make_phase_snapshot(const PhaseLimits& in) {
+  Snapshot snap = make_host_snapshot(in.host_cap.memory, in.host_cap.budget_cap_bytes,
+                                     in.host_cap.cgroup_available_bytes, in.process_rss_bytes);
+  const std::size_t host_owned =
+      in.is_integrated ? vram::sat_add(in.all_owned_vram, in.pinned_now_bytes) : in.pinned_now_bytes;
+  for (Limit& lim : snap.limits) {
+    if (lim.resource.kind == ResourceKind::ram || lim.resource.kind == ResourceKind::commit ||
+        lim.resource.kind == ResourceKind::cgroup) {
+      lim.account.owned_bytes = vram::sat_add(lim.account.owned_bytes, host_owned);
+    }
+  }
+  snap.limits.push_back({{ResourceKind::device, in.device},
+                         {.free_bytes = vram::sat_add(vram::sat_sub(in.usable_vram, in.all_owned_vram), in.floor_vram),
+                          .floor_bytes = in.floor_vram,
+                          .owned_bytes = in.all_owned_vram},
+                         true,
+                         in.is_integrated});
+  snap.limits.push_back({{ResourceKind::pin, 0},
+                         {.free_bytes = in.allow_pin ? in.pin_free_bytes : 0u,
+                          .floor_bytes = 0u,
+                          .owned_bytes = in.pinned_now_bytes},
+                         true,
+                         false});
   return snap;
 }
 

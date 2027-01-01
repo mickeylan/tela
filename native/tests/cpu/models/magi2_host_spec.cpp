@@ -2,6 +2,7 @@
 #include "core/json.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "core/tier_plan.h"
 #include "engine/options.h"
 #include "kernels/moe/types.h"
 #include "lora/types.h"
@@ -18,6 +19,7 @@
 #include "models/magi2/ref_media.h"
 #include "models/magi2/resume.h"
 #include "models/magi2/schedule.h"
+#include "models/magi2/vram_plan.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -714,6 +716,28 @@ void test_options_and_ear_vae_fuzz(const fs::path& dir) {
                    "lat_t=17 n_audio=114 must classify as 25fps");
     check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 0) == 25.0f,
                    "no metadata and no audio must default to 25fps");
+
+    auto write_top_fps_st = [&](const std::string& name, std::string top_fps, std::string tela_json) -> Safetensors {
+      const fs::path p = dir / name;
+      const float z = 0.0f;
+      const std::vector<std::pair<std::string, TensorView>> tv = {
+          {"x", TensorView{Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)}},
+      };
+      std::vector<std::pair<std::string, std::string>> md;
+      if (!top_fps.empty()) md.emplace_back("fps", std::move(top_fps));
+      if (!tela_json.empty()) md.emplace_back("tela", std::move(tela_json));
+      write_safetensors(p, tv, md);
+      return Safetensors(p);
+    };
+    const Safetensors st_top_beats_opts =
+        write_top_fps_st("fps_top_beats_opts.safetensors", "25", R"({"options":["fps=12.5"]})");
+    const Safetensors st_top_only = write_top_fps_st("fps_top_only.safetensors", "12.5", "");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_top_beats_opts, 2, 0) == 25.0f,
+                   "top-level rendered fps metadata must win over raw options");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_top_only, 2, 0) == 12.5f,
+                   "top-level rendered fps works even without embedded tela JSON");
+    check::require(m2::resolve_decode_fps(12.5f, st_top_beats_opts, 2, 0) == 12.5f,
+                   "explicit --fps still overrides top-level fps metadata");
   }
   std::printf("PASS magi2_host_spec: options + EAR_VAE stats (%zu fuzz seeds) + resolve_decode_fps ok\n", seed_count);
 }
@@ -1918,14 +1942,15 @@ void test_spec8_sampler_guidance_and_conditioning() {
     }
   }
 
-  for (const char* ok_s : {"euler", "res_2s", "dpmpp_2m"}) {
+  for (const char* ok_s : {"euler", "res_2s", "dpmpp_2m", "unipc"}) {
     engine::Options o{};
     o.sampler_name = ok_s;
     o.has_explicit_sampler = true;
     const m2::FamilyExtras ex = m2::parse_extras(o);
     check::require((std::string_view(ok_s) == "euler" && ex.sampler == tela::model::Sampler::euler) ||
                        (std::string_view(ok_s) == "res_2s" && ex.sampler == tela::model::Sampler::res_2s) ||
-                       (std::string_view(ok_s) == "dpmpp_2m" && ex.sampler == tela::model::Sampler::dpmpp_2m),
+                       (std::string_view(ok_s) == "dpmpp_2m" && ex.sampler == tela::model::Sampler::dpmpp_2m) ||
+                       (std::string_view(ok_s) == "unipc" && ex.sampler == tela::model::Sampler::unipc),
                    "sampler enum mismatch");
   }
   for (const char* bad_s : {"lcm", "er_sde", "bogus"}) {
@@ -1981,6 +2006,15 @@ void test_spec8_sampler_guidance_and_conditioning() {
     check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
                    "denoise < 1.0 without init latent must fail");
   }
+  {
+    // MAGI-2 parses --extend because H3 has it, but nothing consumes it: unguarded, the render
+    // succeeds as a fresh clip that ignores the anchor, so the flag must fail fast.
+    engine::Options o{};
+    o.extra = {"extend=clip.mp4"};
+    const std::string err = check::error_of([&] { (void)m2::parse_extras(o); });
+    check::require(!err.empty(), "--extend must fail fast for MAGI-2");
+    check::require(err.find("--extend") != std::string::npos, "extend rejection names the flag");
+  }
 
   {
     engine::Options o{};
@@ -2032,15 +2066,27 @@ void test_spec8_sampler_guidance_and_conditioning() {
   }
 
   {
-    const std::vector<int> ok_pins = {4, 12};
-    const auto mask = m2::resolve_pin_mask(ok_pins, 21, 6, true, true);
-    check::require(mask[0] == 1 && mask[1] == 1 && mask[2] == 0 && mask[3] == 1 && mask[5] == 1, "pin mask layout");
+    check::require(m2::pin_frame_to_latent(0, 6) == 0, "pin frame 0 -> latent 0");
+    check::require(m2::pin_frame_to_latent(1, 6) == 1 && m2::pin_frame_to_latent(4, 6) == 1,
+                   "pin frames 1..4 -> latent 1");
+    check::require(m2::pin_frame_to_latent(5, 6) == 2 && m2::pin_frame_to_latent(8, 6) == 2,
+                   "pin frames 5..8 -> latent 2");
+    check::require(m2::pin_frame_to_latent(13, 6) == 4, "pin frame 13 -> latent 4 (frames 13..16)");
+    check::require(m2::pin_frame_to_latent(21, 6) == 5, "pin tail frame clamps to lat_t - 1");
+
+    const std::vector<int> ok_pins = {4, 13};
+    const auto mask = m2::resolve_pin_mask(ok_pins, 22, 6, true, true);
+    check::require(mask[0] == 1 && mask[1] == 1 && mask[2] == 0 && mask[3] == 0 && mask[4] == 1 && mask[5] == 1,
+                   "pin mask layout maps frame 4 -> lat 1 and frame 13 -> lat 4");
     const std::vector<int> oob_pins = {25};
     check::require(!check::error_of([&] { (void)m2::resolve_pin_mask(oob_pins, 21, 6, false, false); }).empty(),
                    "out-of-bounds pin must fail");
-    const std::vector<int> dup_lat_pins = {4, 5};
+    const std::vector<int> dup_lat_pins = {5, 6};
     check::require(!check::error_of([&] { (void)m2::resolve_pin_mask(dup_lat_pins, 21, 6, false, false); }).empty(),
                    "duplicate latent-frame pin must fail");
+    const std::vector<int> distinct_lat_pins = {4, 5};
+    const auto dmask = m2::resolve_pin_mask(distinct_lat_pins, 21, 6, false, false);
+    check::require(dmask[1] == 1 && dmask[2] == 1, "frames 4 and 5 map to distinct latents 1 and 2");
     engine::Options dup_opt{};
     dup_opt.extra = {"pins=4,4"};
     check::require(!check::error_of([&] { (void)m2::parse_extras(dup_opt); }).empty(), "duplicate pin index fails");
@@ -2179,8 +2225,10 @@ void test_pick_moe_token_chunk() {
   // Small / zero sequence lengths clamp to k_min_moe_token_chunk.
   check::require(m2::pick_moe_token_chunk(0, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
                  "total_rows=0");
-  check::require(m2::pick_moe_token_chunk(2048, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
+  check::require(m2::pick_moe_token_chunk(512, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
                  "total_rows<min");
+  check::require(m2::pick_moe_token_chunk(2048, cfg, std::size_t(32) << 30, false) == 2048,
+                 "2048 rows fits below 4096 with 1024 floor");
   check::require(m2::pick_moe_token_chunk(60000, cfg, 0u, false) == m2::k_min_moe_token_chunk, "usable=0");
 
   // Monotonicity with scratch budget (direct budget / per_tok, no arbitrary /4 cliff).
@@ -2216,20 +2264,138 @@ void test_pick_moe_token_chunk() {
   check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, 2048) == 2048,
                  "explicit qkv_chunk override");
 
-  // Hardware-derived piece soft cap (zero hardcoded 1536 MiB cliff).
+  // Architectural piece soft cap (std::min(slab_max, usable / (min_ring_slots + 1)), zero magic cliffs).
   constexpr std::size_t k_slab = std::size_t(2) << 30;
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(8) << 30, std::nullopt, k_slab) == (std::size_t(1) << 30),
-                 "8 GiB GPU -> 1 GiB piece cap");
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(12) << 30, std::nullopt, k_slab) ==
-                     (std::size_t(1536) << 20),
-                 "12 GiB GPU -> 1.5 GiB piece cap");
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, std::nullopt, k_slab) == k_slab,
-                 "24 GiB GPU capped by slab_max_bytes");
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, std::size_t(8) << 30, k_slab) ==
-                     (std::size_t(1) << 30),
-                 "explicit vram budget overrides device total");
-  check::require(m2::derive_piece_soft_cap_bytes(0u, std::nullopt, k_slab) == (k_slab / 2u),
-                 "unknown VRAM falls back to slab_max_bytes / 2");
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(3) << 30, k_slab) == (std::size_t(1) << 30),
+                 "3 GiB usable -> 1 GiB piece cap (usable / 3)");
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, k_slab) == k_slab,
+                 "24 GiB usable capped by slab_max_bytes");
+  check::require(m2::derive_piece_soft_cap_bytes(0u, k_slab) == k_slab,
+                 "unknown usable VRAM falls back to slab_max_bytes");
+
+  // magi2::plan_vram() SSOT invariants (min_ring_slots==3, upload_scratch, !allow_resident, Option 0 & streaming moe_chunk).
+  {
+    const std::array<std::size_t, 16> pieces = {
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
+    };
+    const std::size_t slot_b = std::size_t(100) << 20;
+    const std::size_t post_b = std::size_t(16) << 20;
+    const std::size_t base_s = std::size_t(64) << 20;
+    const std::size_t fixed_w = std::size_t(32) << 20;
+    const std::size_t per_tok = m2::moe_scratch_bytes_per_token(cfg, false);
+    const int rows = 16384;
+    const std::size_t min_moe = per_tok * static_cast<std::size_t>(m2::k_min_moe_token_chunk);
+    const std::size_t min_dit_s = checked::round_up(base_s + min_moe, m2::k_vram_align_bytes);
+    const std::size_t total_w = std::size_t(1600) << 20;
+
+    m2::VramPlanInput pin{};
+    pin.total_usable_bytes = fixed_w + total_w + min_dit_s + (std::size_t(8) << 20);
+    pin.piece_bytes = pieces;
+    pin.min_ring_slots = 3;
+    pin.ring_slot_bytes = slot_b;
+    pin.upload_scratch_bytes = post_b;
+    pin.fixed_work_bytes = fixed_w;
+    pin.base_dit_scratch_bytes = base_s;
+    pin.total_rows = rows;
+    pin.moe_bytes_per_token = per_tok;
+    pin.allow_resident_weights = true;
+    const m2::VramPlan vp_tight_res = m2::plan_vram(pin);
+    check::require(vp_tight_res.fits && vp_tight_res.all_resident && vp_tight_res.ring_slots == 0 &&
+                       vp_tight_res.moe_token_chunk == m2::k_min_moe_token_chunk &&
+                       vp_tight_res.weight_vram_target == total_w,
+                   "Option 0 must scale down moe_chunk to stay all-resident on tight GPU");
+
+    const std::size_t ring4 = m2::ring_arena_bytes(4, slot_b, post_b);
+    const std::size_t ring3 = m2::ring_arena_bytes(3, slot_b, post_b);
+    const std::size_t pref_moe = per_tok * static_cast<std::size_t>(m2::k_stream_moe_chunk);
+    const std::size_t pref_dit_s = checked::round_up(base_s + pref_moe, m2::k_vram_align_bytes);
+    pin.total_usable_bytes = fixed_w + pref_dit_s + ring4 + (std::size_t(250) << 20);
+    const m2::VramPlan vp_stream4 = m2::plan_vram(pin);
+    check::require(vp_stream4.fits && !vp_stream4.all_resident && vp_stream4.ring_slots == 4 &&
+                       vp_stream4.ring_bytes == ring4 &&
+                       vp_stream4.moe_token_chunk == m2::k_stream_moe_chunk &&
+                       vp_stream4.weight_vram_target == (std::size_t(250) << 20),
+                   "roomy streaming plan picks 4 slots, keeps 4096 chunk, and prioritizes Tier-0 weights");
+
+    pin.total_usable_bytes = fixed_w + min_dit_s + ring3 + (std::size_t(10) << 20);
+    const m2::VramPlan vp_stream3 = m2::plan_vram(pin);
+    check::require(vp_stream3.fits && !vp_stream3.all_resident && vp_stream3.ring_slots == 3 &&
+                       vp_stream3.ring_bytes == ring3 &&
+                       vp_stream3.moe_token_chunk == m2::k_min_moe_token_chunk,
+                   "tight streaming plan steps down to min_ring_slots==3 and 1024 MoE chunk floor");
+
+    pin.allow_resident_weights = false;
+    pin.total_usable_bytes = std::size_t(8) << 30;
+    const m2::VramPlan vp_no_res = m2::plan_vram(pin);
+    check::require(vp_no_res.fits && !vp_no_res.all_resident && vp_no_res.weight_vram_target == 0u &&
+                       vp_no_res.ring_slots == 4 && vp_no_res.moe_token_chunk > m2::k_min_moe_token_chunk,
+                   "!allow_resident_weights must set weight_vram_target=0 and expand moe_token_chunk from surplus");
+
+    pin.total_usable_bytes = fixed_w + min_dit_s + ring3 - 1u;
+    const m2::VramPlan vp_oom = m2::plan_vram(pin);
+    check::require(!vp_oom.fits && vp_oom.min_required_bytes == fixed_w + min_dit_s + ring3,
+                   "infeasible budget must report fits=false and exact min_required_bytes");
+  }
+
+  // Exact plan::reuse_pin_bytes() (INT8 K/V + F32 scales via SSOT reuse_slot_bytes, matches ReuseCache::prepare).
+  {
+    plan::Settings rs{};
+    rs.reuse_blocks = 10;
+    rs.reuse_adaptive = true;
+    const plan::Layout lay = m2::make_plan_layout(1024, 768);
+    const plan::ModelDims dims{40, 64, 128, 6144, 8, 24576};
+    const int expected_blocks = plan::scaled_blocks(plan::k_adaptive_max_ratio, 40);
+    const std::size_t expected_slot = checked::round_up(std::size_t(256u) * 8u * (2u * 128u + 8u), 256u);
+    check::require(plan::reuse_slot_bytes(256, 8, 128) == expected_slot,
+                   "plan::reuse_slot_bytes must match INT8 K/V + F32 scale layout (264 B/row-head)");
+    check::require(plan::reuse_slot_bytes(0, 8, 128) == 0u && plan::reuse_slot_bytes(256, 0, 128) == 0u,
+                   "plan::reuse_slot_bytes must return 0 on non-positive dims");
+    const std::size_t bound_b = checked::round_up(std::size_t(256u) * 24576u * 2u, 256u);
+    const std::size_t expected_pin = static_cast<std::size_t>(expected_blocks) * expected_slot + 3u * bound_b;
+    check::require(plan::reuse_pin_bytes(rs, lay, dims) == expected_pin,
+                   "plan::reuse_pin_bytes must include exact INT8 KV slots + boundary + 2x adaptive boundaries");
+    rs.reuse_blocks = 0;
+    check::require(plan::reuse_pin_bytes(rs, lay, dims) == 0u, "reuse disabled must reserve 0 pin bytes");
+  }
+
+  // UMA (is_integrated=true) phase eviction snapshot must pass invalid_limit() and evict cleanly.
+  {
+    constexpr std::size_t k_gib = std::size_t(1) << 30;
+    os::HostCapacity hcap{};
+    hcap.memory.total_bytes = 64u * k_gib;
+    hcap.memory.available_bytes = 6u * k_gib;
+    hcap.memory.commit_available_bytes = 6u * k_gib;
+    hcap.pin_limit_bytes = 32u * k_gib;
+    const gpu::Snapshot snap = gpu::make_phase_snapshot({
+        .device = 0,
+        .is_integrated = true,
+        .all_owned_vram = 20u * k_gib,
+        .floor_vram = 2u * k_gib,
+        .usable_vram = 22u * k_gib,
+        .host_cap = hcap,
+        .process_rss_bytes = 20u * k_gib,
+        .pinned_now_bytes = 2u * k_gib,
+        .allow_pin = false,
+        .pin_free_bytes = 0u,
+    });
+    const std::array<gpu::EvictableStage, 2> stages{{
+        {.stage_id = 0u, .role = gpu::StageRole::scratch, .vram_bytes = 2u * k_gib, .host_bytes = 0u,
+         .reload_cost_ms = 0.0, .pinned_required = false, .pin_bytes = 0u},
+        {.stage_id = 2u, .role = gpu::StageRole::backbone_resident, .vram_bytes = 18u * k_gib, .host_bytes = 0u,
+         .reload_cost_ms = 500.0, .pinned_required = false, .pin_bytes = 0u},
+    }};
+    const std::array<gpu::PhaseCost, 1> incoming{{
+        {gpu::Phase::decode, 0, {gpu::ResourceKind::device, 0}, 6u * k_gib, 0},
+    }};
+    const gpu::EvictionPlan ep = gpu::pick_evictions(snap, stages, incoming, 0);
+    check::require(ep.fit.status != gpu::FitStatus::invalid,
+                   "UMA phase eviction snapshot must not fail invalid_limit()");
+    check::require(ep.fits && ep.stage_ids.size() == 2u && ep.stage_ids[0] == 0u && ep.stage_ids[1] == 2u,
+                   "UMA phase eviction must evict scratch then resident backbone to satisfy decode demand");
+  }
 
   // Config::validate accepts arbitrary positive adapter channels and rejects <= 0.
   m2::Config custom_ch = cfg;
@@ -2239,6 +2405,31 @@ void test_pick_moe_token_chunk() {
   m2::validate(custom_ch);
   custom_ch.video_in_channels = 0;
   check::require(!check::error_of([&] { m2::validate(custom_ch); }).empty(), "zero video_in_channels rejected");
+
+  // Config::load_config_json rejects duplicate or non-integer moe_layers (including element 0).
+  {
+    const check::ScratchDir cfg_tmp("magi2_moe_layers_cfg");
+    auto write_cfg = [&](const char* name, const std::string& layers_json) {
+      const fs::path p = cfg_tmp.dir / name;
+      std::ofstream f(p);
+      f << R"({"moe_config":{"moe_layers":)" << layers_json << R"(}})";
+      return p;
+    };
+    const m2::Config ok_cfg = m2::Config::load_json(write_cfg("ok.json", "[2, 3, 4]"));
+    check::require(ok_cfg.moe_first_layer == 2 && ok_cfg.moe_last_layer == 4, "valid contiguous moe_layers accepted");
+    check::require(
+        check::error_of([&] { (void)m2::Config::load_json(write_cfg("dup.json", "[2, 2, 4]")); }).find("duplicates") !=
+            std::string::npos,
+        "duplicate moe_layers [2, 2, 4] rejected");
+    check::require(
+        check::error_of([&] { (void)m2::Config::load_json(write_cfg("str0.json", "[\"2\", 3]")); }).find("int") !=
+            std::string::npos,
+        "non-integer moe_layers element 0 rejected");
+    check::require(
+        check::error_of([&] { (void)m2::Config::load_json(write_cfg("flt0.json", "[2.5, 3]")); }).find("int") !=
+            std::string::npos,
+        "float moe_layers element 0 rejected");
+  }
 
   std::printf("PASS magi2_host_spec: derived budgets & chunking ok (per_asym=%zuB, per_rot=%zuB)\n", per_asym, per_rot);
 }
@@ -2499,7 +2690,415 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
     check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
                    "stop-preview without stop-after-step must fail");
   }
+  {
+    engine::Options o{};
+    o.sampler_name = "unipc";
+    o.has_explicit_sampler = true;
+    o.extra = {"resume=step_02.safetensors"};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   "--sampler unipc with --resume must fail fast");
+  }
+  {
+    engine::Options o{};
+    o.sampler_name = "unipc";
+    o.has_explicit_sampler = true;
+    o.extra = {"resume-dir=ckpts"};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   "--sampler unipc with --resume-dir must fail fast");
+  }
+  {
+    m2::ResumeExpectation unipc_exp = exp;
+    unipc_exp.sampler = model::Sampler::unipc;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, unipc_exp); }).empty(),
+                   "load_step_checkpoint must reject 2-history sampler (unipc)");
+  }
+  {
+    const window::Quantum q = m2::window_quantum(25.0);
+    const window::Plan multi = window::plan(q, 20, q.audio_ticks(20), 0, 37, 0);
+    const window::Plan single = window::plan(q, 10, q.audio_ticks(10), 0, 0, 0);
+    const window::Schedule sched_avg = window::resolve_schedule(window::Blend{window::BlendMode::average}, q, 8, false);
+    const window::Schedule sched_warm =
+        window::resolve_schedule(window::Blend{window::BlendMode::warmup, 2, 5}, q, 8, false);
+    const window::Schedule sched_pin = window::resolve_schedule(window::Blend{window::BlendMode::pin}, q, 8, false);
+    m2::FamilyExtras ex_unipc{};
+    ex_unipc.sampler = model::Sampler::unipc;
+    m2::validate_window_compat(ex_unipc, 1.0f, single, sched_avg, 8);
+    m2::validate_window_compat(ex_unipc, 3.0f, multi, sched_pin, 8);
+    check::require(!check::error_of([&] { m2::validate_window_compat(ex_unipc, 1.0f, multi, sched_avg, 8); }).empty(),
+                   "unipc must be rejected on blended average windows");
+    check::require(!check::error_of([&] { m2::validate_window_compat(ex_unipc, 1.0f, multi, sched_warm, 8); }).empty(),
+                   "unipc must be rejected on blended warmup windows");
+  }
   std::printf("PASS magi2_host_spec: resume validation + hessian dir guard + observer options ok\n");
+}
+
+void test_issue_675_regressions(const fs::path& dir) {
+  // #675.6 & #675.7: :sigma= LoRA disables reuse/ref-cache; res_2s disables tea/taylor step-cache.
+  {
+    plan::Settings s{};
+    check::require(plan::set(s, "ref-cache", "dna", 40), "set ref-cache=dna");
+    check::require(plan::set(s, "step-cache", "reuse+tea", 40), "set step-cache=reuse+tea");
+
+    const m2::EffectiveAttention with_sigma = m2::resolve_effective_attention(s, model::Sampler::euler, true);
+    check::require(with_sigma.disabled_reuse_for_sigma_lora && !with_sigma.disabled_step_cache_for_multistage &&
+                       with_sigma.settings.ref_cache == plan::RefCache::off && with_sigma.settings.reuse_blocks == 0 &&
+                       with_sigma.settings.step_cache == plan::StepCache::tea,
+                   "#675.6: sigma LoRA disables ref-cache and reuse while keeping tea");
+
+    const m2::EffectiveAttention with_res2s = m2::resolve_effective_attention(s, model::Sampler::res_2s, false);
+    check::require(!with_res2s.disabled_reuse_for_sigma_lora && with_res2s.disabled_step_cache_for_multistage &&
+                       with_res2s.settings.step_cache == plan::StepCache::off &&
+                       with_res2s.settings.ref_cache == plan::RefCache::on,
+                   "#675.7: res_2s disables tea/taylor step-cache while preserving ref-cache");
+
+    plan::Settings tay{};
+    check::require(plan::set(tay, "step-cache", "taylor", 40), "set step-cache=taylor");
+    const m2::EffectiveAttention tay_res2s = m2::resolve_effective_attention(tay, model::Sampler::res_2s, false);
+    check::require(tay_res2s.disabled_step_cache_for_multistage &&
+                       tay_res2s.settings.step_cache == plan::StepCache::off,
+                   "#675.7: res_2s disables taylor step-cache");
+    const m2::EffectiveAttention tay_euler = m2::resolve_effective_attention(tay, model::Sampler::euler, false);
+    check::require(!tay_euler.disabled_step_cache_for_multistage &&
+                       tay_euler.settings.step_cache == plan::StepCache::taylor,
+                   "#675.7: euler keeps taylor step-cache");
+  }
+
+  // #675.8: encode_cache keys include TELA_VERSION and hash adjacent tokenizer.json for single-file encoders.
+  {
+    const fs::path enc_dir = dir / "enc_cache_ver";
+    fs::create_directories(enc_dir);
+    const fs::path enc_file = enc_dir / "qwen35.safetensors";
+    const fs::path adj_tok = enc_dir / "tokenizer.json";
+    const fs::path vae_file = enc_dir / "vae.safetensors";
+    const fs::path img_file = enc_dir / "first.png";
+    {
+      std::ofstream(enc_file) << "weights_v1";
+      std::ofstream(adj_tok) << R"({"version":"1"})";
+      std::ofstream(vae_file) << "vae_v1";
+      std::ofstream(img_file) << "img_v1";
+    }
+    const m2::PromptKeyInput pk_v1{enc_file, {}, "hello", 61, 5120, {}, "0.6.3"};
+    const m2::PromptKeyInput pk_v2{enc_file, {}, "hello", 61, 5120, {}, "0.7.0"};
+    const auto d_v1 = m2::prompt_cache_digest(pk_v1);
+    const auto d_v2 = m2::prompt_cache_digest(pk_v2);
+    check::require(d_v1 != d_v2, "#675.8: prompt_cache_digest must change when TELA_VERSION changes");
+
+    {
+      std::ofstream(adj_tok) << R"({"version":"2"})";
+    }
+    const auto d_tok2 = m2::prompt_cache_digest(pk_v1);
+    check::require(d_tok2 != d_v1, "#675.8: adjacent tokenizer.json change must invalidate single-file prompt key");
+
+    const fs::path sharded_dir = dir / "enc_sharded_tok";
+    fs::create_directories(sharded_dir);
+    {
+      std::ofstream(sharded_dir / "tokenizer.json") << R"({"v":"1"})";
+    }
+    const m2::PromptKeyInput pk_dir{sharded_dir, {}, "hello", 61, 5120, {}, "0.6.3"};
+    const auto d_dir1 = m2::prompt_cache_digest(pk_dir);
+    {
+      std::ofstream(sharded_dir / "tokenizer.json") << R"({"v":"22"})";
+    }
+    const auto d_dir2 = m2::prompt_cache_digest(pk_dir);
+    check::require(d_dir2 != d_dir1, "#675.8: sharded encoder directory must hash dir/tokenizer.json");
+
+    const fs::path bpe_dir = dir / "enc_sharded_bpe";
+    fs::create_directories(bpe_dir);
+    {
+      std::ofstream(bpe_dir / "vocab.json") << R"({"a":0})";
+      std::ofstream(bpe_dir / "merges.txt") << "#v1\n";
+    }
+    const m2::PromptKeyInput pk_bpe{bpe_dir, {}, "hello", 61, 5120, {}, "0.6.3"};
+    const auto d_bpe1 = m2::prompt_cache_digest(pk_bpe);
+    {
+      std::ofstream(bpe_dir / "merges.txt") << "#v2_changed\n";
+    }
+    const auto d_bpe2 = m2::prompt_cache_digest(pk_bpe);
+    check::require(d_bpe2 != d_bpe1, "#675.8: sharded encoder directory must hash dir/vocab.json + dir/merges.txt");
+
+    const m2::FirstFrameKeyInput fk_v1{true, vae_file, img_file, {}, 896, 512, 48, "0.6.3"};
+    const m2::FirstFrameKeyInput fk_v2{true, vae_file, img_file, {}, 896, 512, 48, "0.7.0"};
+    check::require(m2::first_frame_cache_digest(fk_v1) != m2::first_frame_cache_digest(fk_v2),
+                   "#675.8: first_frame_cache_digest must change when TELA_VERSION changes");
+
+    const std::array<std::uint8_t, 12> rgb = {};
+    const std::array<m2::PictureView, 1> pics = {{{rgb.data(), 2, 2}}};
+    const m2::RefImagesKeyInput rk_v1{vae_file, 48, pics, "0.6.3"};
+    const m2::RefImagesKeyInput rk_v2{vae_file, 48, pics, "0.7.0"};
+    check::require(m2::ref_images_cache_digest(rk_v1) != m2::ref_images_cache_digest(rk_v2),
+                   "#675.8: ref_images_cache_digest must change when TELA_VERSION changes");
+  }
+
+  // --qkv-chunk off must disable chunking distinctly from auto.
+  {
+    plan::Settings q_auto{}, q_off{}, q_exp{};
+    check::require(plan::set(q_auto, "qkv-chunk", "auto", 40), "qkv-chunk=auto");
+    check::require(plan::set(q_off, "qkv-chunk", "off", 40), "qkv-chunk=off");
+    check::require(plan::set(q_exp, "qkv-chunk", "2048", 40), "qkv-chunk=2048");
+    const int r_auto = m2::resolve_qkv_chunk_rows(q_auto, 0);
+    const int r_off = m2::resolve_qkv_chunk_rows(q_off, 0);
+    const int r_exp = m2::resolve_qkv_chunk_rows(q_exp, 0);
+    check::require(r_auto == 0 && r_off == m2::k_qkv_chunk_off && r_exp == 2048,
+                   "resolve_qkv_chunk_rows distinguishes auto, off, and explicit");
+    check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, r_auto) == 3072,
+                   "qkv-chunk=auto picks L2 chunk");
+    check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, r_off) == 66769,
+                   "qkv-chunk=off disables chunking (returns total_rows)");
+    check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, r_exp) == 2048,
+                   "qkv-chunk=2048 honors explicit size");
+  }
+
+  std::printf("PASS magi2_host_spec: #675 regression suite ok\n");
+}
+
+void test_vram_ram_pin_matrix() {
+  constexpr std::size_t k_mib = std::size_t(1) << 20;
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr std::array<std::size_t, 9> k_vrams_gib = {2, 4, 6, 8, 12, 16, 24, 48, 96};
+  constexpr std::array<std::size_t, 5> k_rams_gib = {8, 16, 32, 64, 128};
+
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const std::size_t per_tok = m2::moe_scratch_bytes_per_token(cfg, true);
+  const std::size_t fixed_work = 768u * k_mib;
+  const std::size_t base_scratch = 1024u * k_mib;
+  const std::size_t upload_ws = 16u * k_mib;
+  const std::size_t staging_pin = 128u * k_mib;
+  const std::size_t pin_headroom = 512u * k_mib;
+  const std::size_t reuse_reserve = 256u * k_mib;
+  constexpr int k_rows = 30680;
+
+  // 482B-proportioned split-head piece table (~210 GiB across 420 pieces at 512 MiB max piece).
+  std::vector<std::size_t> piece_sizes(420u, 512u * k_mib);
+  std::vector<core::PieceSpec> piece_specs(piece_sizes.size());
+  for (std::size_t i = 0; i < piece_sizes.size(); ++i) piece_specs[i] = {piece_sizes[i], 0};
+
+  int cells_checked = 0;
+  int tight_stepdown_cells = 0;
+  for (int wddm = 0; wddm <= 1; ++wddm) {
+    const bool is_wddm = (wddm == 1);
+    for (std::size_t ram_g : k_rams_gib) {
+      const std::size_t ram_b = ram_g * k_gib;
+      const std::size_t pin_cap = is_wddm ? (ram_b * 7u / 16u) : (ram_b * 3u / 4u);
+      const os::HostBudget hb{
+          .total_bytes = ram_b,
+          .avail_bytes = ram_b - std::min(ram_b / 8u, 4u * k_gib),
+          .pin_free_bytes = pin_cap,
+          .allow_pin = true,
+          .budget_cap_bytes = 0u,
+      };
+      const core::Tier1Budget t1 = core::plan_tier1_budget(hb, reuse_reserve, pin_headroom);
+      check::require(t1.host_pin_budget_bytes <= pin_cap, "M6: tier1 budget must not exceed pin cap");
+
+      int prev_vram_count = -1;
+      for (std::size_t vram_g : k_vrams_gib) {
+        const std::size_t vram_b = vram_g * k_gib;
+        const std::size_t floor_b = vram::startup_floor_bytes(is_wddm, vram_b, vram_b);
+        const std::size_t usable_v = vram::usable_with_floor(vram_b, floor_b, 0u, 0u, 0u);
+
+        const std::size_t soft_cap = m2::derive_piece_soft_cap_bytes(usable_v, 2u * k_gib, 3);
+        std::vector<std::size_t> cell_pieces;
+        cell_pieces.reserve(piece_sizes.size());
+        std::size_t max_p = 0u;
+        for (std::size_t b : piece_sizes) {
+          const std::size_t p = std::min(b, std::max<std::size_t>(128u * k_mib, soft_cap));
+          cell_pieces.push_back(p);
+          max_p = std::max(max_p, p);
+        }
+
+        m2::VramPlanInput pin{};
+        pin.total_usable_bytes = usable_v;
+        pin.piece_bytes = cell_pieces;
+        pin.min_ring_slots = 3;
+        pin.ring_slot_bytes = max_p;
+        pin.upload_scratch_bytes = upload_ws;
+        pin.fixed_work_bytes = fixed_work;
+        pin.base_dit_scratch_bytes = base_scratch;
+        pin.total_rows = k_rows;
+        pin.moe_bytes_per_token = per_tok;
+        pin.allow_resident_weights = true;
+        const m2::VramPlan vp = m2::plan_vram(pin);
+
+        if (vp.fits) {
+          const std::size_t total_planned =
+              vram::sat_add(vram::sat_add(vp.weight_vram_target, fixed_work),
+                            vram::sat_add(vp.dit_scratch_bytes, vp.ring_bytes));
+          check::require(total_planned <= usable_v,
+                         "M6: planned VRAM must stay <= usable_vram across all 90 cells");
+          check::require(vp.moe_token_chunk >= m2::k_min_moe_token_chunk &&
+                             vp.moe_token_chunk <= m2::k_max_moe_token_chunk,
+                         "M6: moe_token_chunk out of bounds");
+          if (vram_g <= 6u && vp.moe_token_chunk < m2::k_stream_moe_chunk) ++tight_stepdown_cells;
+
+          std::vector<core::PieceSpec> cell_specs(cell_pieces.size());
+          for (std::size_t i = 0; i < cell_pieces.size(); ++i) cell_specs[i] = {cell_pieces[i], 0};
+          core::TierPlanInput ti{};
+          ti.vram_budget_bytes = vp.weight_vram_target;
+          ti.host_pin_budget_bytes = t1.host_pin_budget_bytes;
+          ti.staging_pin_reserve_bytes = staging_pin;
+          ti.order = core::PlacementOrder::interleaved;
+          const core::TierPlan tp = core::plan_tiers(cell_specs, ti);
+          check::require(tp.vram_bytes <= vp.weight_vram_target, "M6: Tier-0 VRAM must stay <= target");
+          check::require(tp.host_pinned_bytes <= t1.host_pin_budget_bytes, "M6: Tier-1 pin must stay <= budget");
+          if (tp.disk_count > 0 && tp.host_pinned_bytes > 0u) {
+            check::require(tp.host_pinned_bytes + staging_pin <= t1.host_pin_budget_bytes,
+                           "M6: Tier-1 + staging must fit inside pin budget when Tier-2 streams");
+          }
+          if (prev_vram_count >= 0 && vram_g >= 8u) {
+            check::require(tp.vram_count >= prev_vram_count,
+                           "M6: Tier-0 piece count must be monotonic in VRAM for fixed RAM/WDDM");
+          }
+          prev_vram_count = tp.vram_count;
+        }
+        ++cells_checked;
+      }
+    }
+  }
+  check::require(cells_checked == 90, "M6: expected exact 90 matrix cells (9 VRAM x 5 RAM x 2 WDDM)");
+  check::require(tight_stepdown_cells > 0, "M6: tight 4-6 GiB cells must exercise MoE chunk step-down below 4096");
+
+  // Monotonicity in RAM for fixed VRAM (24 GiB) & WDDM=0.
+  std::size_t prev_pin = 0u;
+  for (std::size_t ram_g : k_rams_gib) {
+    const std::size_t ram_b = ram_g * k_gib;
+    const os::HostBudget hb{
+        .total_bytes = ram_b,
+        .avail_bytes = ram_b - 4u * k_gib,
+        .pin_free_bytes = ram_b * 3u / 4u,
+        .allow_pin = true,
+        .budget_cap_bytes = 0u,
+    };
+    const core::Tier1Budget t1 = core::plan_tier1_budget(hb, reuse_reserve, pin_headroom);
+    core::TierPlanInput ti{};
+    ti.vram_budget_bytes = 16u * k_gib;
+    ti.host_pin_budget_bytes = t1.host_pin_budget_bytes;
+    ti.staging_pin_reserve_bytes = staging_pin;
+    ti.order = core::PlacementOrder::interleaved;
+    const core::TierPlan tp = core::plan_tiers(piece_specs, ti);
+    check::require(tp.host_pinned_bytes >= prev_pin, "M6: Tier-1 pinned bytes must be monotonic in RAM");
+    prev_pin = tp.host_pinned_bytes;
+  }
+
+  std::printf("PASS magi2_host_spec: M6 90-cell VRAM x RAM x WDDM matrix ok (tight_stepdowns=%d)\n",
+              tight_stepdown_cells);
+}
+
+void test_dynamic_stream_moe_and_router_chunk() {
+  constexpr std::size_t k_mib = std::size_t{1024} * 1024u;
+  constexpr std::size_t k_gib = std::size_t{1024} * k_mib;
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const std::size_t per_tok_nvfp4 = m2::moe_scratch_bytes_per_token(cfg, false);
+  const std::size_t per_tok_convrot = m2::moe_scratch_bytes_per_token(cfg, true);
+  const std::vector<std::size_t> pieces(420u, 512u * k_mib);
+  constexpr int k_rows_62k = 61990;
+  constexpr int k_rows_30k = 30680;
+  const std::size_t fixed_w = 768u * k_mib;
+  const std::size_t base_s = 1024u * k_mib;
+  const std::size_t upload_ws = 16u * k_mib;
+
+  auto plan_for = [&](std::size_t usable_b, int rows, std::size_t per_tok, bool allow_res) {
+    m2::VramPlanInput pin{};
+    pin.total_usable_bytes = usable_b;
+    pin.piece_bytes = pieces;
+    pin.min_ring_slots = 3;
+    pin.ring_slot_bytes = 512u * k_mib;
+    pin.upload_scratch_bytes = upload_ws;
+    pin.fixed_work_bytes = fixed_w;
+    pin.base_dit_scratch_bytes = base_s;
+    pin.total_rows = rows;
+    pin.moe_bytes_per_token = per_tok;
+    pin.allow_resident_weights = allow_res;
+    return m2::plan_vram(pin);
+  };
+
+  // Tight VRAM (<= 16 GiB): streaming moe_token_chunk stays <= 4096 (M0/M1/M2/16G unchanged).
+  for (std::size_t vram_g : {std::size_t{4}, std::size_t{8}, std::size_t{12}, std::size_t{16}}) {
+    const m2::VramPlan vp = plan_for(vram_g * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    if (vp.fits) {
+      check::require(vp.moe_token_chunk <= m2::k_stream_moe_chunk,
+                     "tight VRAM (<=16 GiB) must not expand streaming moe_token_chunk above 4096");
+      check::require(vp.peak_bytes <= vram_g * k_gib, "tight VRAM plan must stay <= cap");
+    }
+  }
+
+  // Non-multiple sequence length in (1024, 4096) must stay 1 chunk (3500, not floored to 3072).
+  {
+    const m2::VramPlan vp_3500 = plan_for(12u * k_gib, 3500, per_tok_nvfp4, true);
+    check::require(vp_3500.fits && vp_3500.moe_token_chunk == 3500,
+                   "total_rows=3500 in (1024, 4096) must keep full 3500 single chunk without splitting");
+  }
+
+  // Smooth headroom scaling (zero 20 GiB cliff): 19.5 GiB WDDM 4090 smoothly selects 8192.
+  const std::size_t base_moe = per_tok_nvfp4 * static_cast<std::size_t>(m2::k_stream_moe_chunk);
+  {
+    const std::size_t wddm_4090_b = (std::size_t{39} * k_gib) / 2u;  // 19.5 GiB
+    const m2::VramPlan vp195 = plan_for(wddm_4090_b, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp195.fits && !vp195.all_resident && vp195.moe_token_chunk == 8192,
+                   "19.5 GiB WDDM 4090 must smoothly expand streaming moe_token_chunk to 8192 (no 20 GiB cliff)");
+    check::require(vp195.peak_bytes <= wddm_4090_b, "19.5 GiB plan must stay <= cap");
+  }
+  {
+    const m2::VramPlan vp24 = plan_for(22u * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp24.fits && !vp24.all_resident && vp24.moe_token_chunk == 8192,
+                   "24G (~22 GiB usable) NVFP4/EXL3 must expand streaming moe_token_chunk to 8192");
+    check::require(per_tok_nvfp4 * static_cast<std::size_t>(vp24.moe_token_chunk) - base_moe <= 512u * k_mib,
+                   "24G extra MoE scratch delta must stay <= 512 MiB");
+    check::require(vp24.peak_bytes <= 22u * k_gib, "24G plan must stay <= cap");
+  }
+  {
+    const m2::VramPlan vp48 = plan_for(45u * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp48.fits && !vp48.all_resident && vp48.moe_token_chunk == 16384,
+                   "48G (~45 GiB usable) NVFP4/EXL3 must expand streaming moe_token_chunk to 16384");
+    check::require(vp48.peak_bytes <= 45u * k_gib, "48G plan must stay <= cap");
+  }
+  {
+    const m2::VramPlan vp96 = plan_for(92u * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp96.fits && !vp96.all_resident && vp96.moe_token_chunk == 32768,
+                   "96G (~92 GiB usable) NVFP4/EXL3 must expand streaming moe_token_chunk to 32768");
+    check::require(per_tok_nvfp4 * static_cast<std::size_t>(vp96.moe_token_chunk) - base_moe <= 2u * k_gib,
+                   "96G extra MoE scratch delta must stay <= 2 GiB");
+    check::require(vp96.peak_bytes <= 92u * k_gib, "96G plan must stay <= cap");
+  }
+  {
+    const m2::VramPlan vp96_30k = plan_for(92u * k_gib, k_rows_30k, per_tok_nvfp4, true);
+    check::require(vp96_30k.fits && vp96_30k.moe_token_chunk == k_rows_30k,
+                   "96G with 30680 rows must fit entire sequence in 1 MoE chunk");
+  }
+  {
+    const m2::VramPlan vp96_cr = plan_for(92u * k_gib, k_rows_62k, per_tok_convrot, true);
+    check::require(vp96_cr.fits && vp96_cr.moe_token_chunk == 16384 &&
+                       per_tok_convrot * static_cast<std::size_t>(vp96_cr.moe_token_chunk) -
+                               per_tok_convrot * static_cast<std::size_t>(m2::k_stream_moe_chunk) <=
+                           2u * k_gib,
+                   "96G non-asym ConvRot must respect <= 2 GiB extra scratch delta");
+  }
+
+  // Router chunk sizing: rt_scope bytes must never exceed moe_scope per-chunk budget (0 B peak VRAM increase on M0),
+  // and L2-aware sizing keeps x_heads_f32 + logits resident inside ~75% of L2.
+  for (int moe_chunk : {1024, 4096, 8192, 16384, 32768}) {
+    const int rt = m2::pick_router_token_chunk(k_rows_62k, moe_chunk, cfg.moe_heads, cfg.moe_d_head(),
+                                               cfg.moe_experts, per_tok_nvfp4, 0u);
+    const std::size_t rt_bytes = static_cast<std::size_t>(cfg.moe_heads) * static_cast<std::size_t>(rt) *
+                                 static_cast<std::size_t>(cfg.moe_d_head() + cfg.moe_experts) * sizeof(float);
+    const std::size_t moe_bytes = static_cast<std::size_t>(moe_chunk) * per_tok_nvfp4;
+    check::require(rt >= 1 && rt <= m2::k_max_router_token_chunk && rt <= moe_chunk && rt_bytes <= moe_bytes,
+                   "router chunk must stay bounded by moe_scope scratch budget");
+  }
+  check::require(m2::pick_router_token_chunk(k_rows_62k, 8192, cfg.moe_heads, cfg.moe_d_head(), cfg.moe_experts,
+                                             per_tok_nvfp4, 72u * k_mib) == 1024,
+                 "72 MiB L2 (4090) must select 1024 router chunk to keep 48 MiB working set L2-resident");
+  check::require(m2::pick_router_token_chunk(k_rows_62k, 32768, cfg.moe_heads, cfg.moe_d_head(), cfg.moe_experts,
+                                             per_tok_nvfp4, 128u * k_mib) == 2048,
+                 "128 MiB L2 (PRO 6000) must select 2048 router chunk to keep 96 MiB working set L2-resident");
+  // Adversarial synthetic model where rt_per_tok > moe_per_tok must still clamp rt_bytes <= moe_bytes.
+  {
+    const int rt_adv = m2::pick_router_token_chunk(4096, 1024, 32, 512, 256, std::size_t{4096});
+    const std::size_t rt_bytes = static_cast<std::size_t>(32) * static_cast<std::size_t>(rt_adv) *
+                                 static_cast<std::size_t>(512 + 256) * sizeof(float);
+    check::require(rt_adv >= 1 && rt_bytes <= std::size_t{1024} * std::size_t{4096},
+                   "adversarial router chunk must clamp to moe_budget");
+  }
+
+  std::printf("PASS magi2_host_spec: dynamic streaming moe_token_chunk & router chunk sizing ok\n");
 }
 
 }  // namespace
@@ -2523,5 +3122,8 @@ int main() {
     test_w4a8_tile_path_dispatch_matrix();
     test_pick_moe_token_chunk();
     test_resume_validation_and_hessian_dir_guard(tmp.dir);
+    test_issue_675_regressions(tmp.dir);
+    test_vram_ram_pin_matrix();
+    test_dynamic_stream_moe_and_router_chunk();
   });
 }

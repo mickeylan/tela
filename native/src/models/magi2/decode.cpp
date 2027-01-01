@@ -1,5 +1,6 @@
 #include "models/magi2/decode.h"
 
+#include "core/capacity.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/json.h"
@@ -9,10 +10,14 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "gpu/memory_plan.h"
+#include "models/common/observer.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/options.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/stitch.h"
+#include "models/magi2/vram_plan.h"
+#include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 
 #include <algorithm>
@@ -34,7 +39,6 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 constexpr int k_rgb_channels = 3;
-constexpr std::size_t k_arena_align_bytes = 256u;
 
 std::optional<float> validate_segment_metadata(const Safetensors& st, std::size_t idx) {
   if (const auto fam_it = st.metadata().find("family"); fam_it != st.metadata().end() && !fam_it->second.empty()) {
@@ -44,7 +48,6 @@ std::optional<float> validate_segment_metadata(const Safetensors& st, std::size_
           "inputs");
     }
   }
-  std::optional<float> meta_fps;
   if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty()) {
     try {
       const nlohmann::json j = parse::json_checked(it->second, std::size_t(4) << 20);
@@ -56,26 +59,19 @@ std::optional<float> validate_segment_metadata(const Safetensors& st, std::size_
                 "magi2 decode: segment " + std::to_string(idx) + " has incompatible family '" + f + "'", "inputs");
           }
         }
-        if (const auto oi = j.find("options"); oi != j.end() && oi->is_array()) {
-          for (const auto& item : *oi) {
-            if (!item.is_string()) continue;
-            try {
-              const std::string raw_opt = item.get<std::string>();
-              const parse::OptionPair p = parse::split_pair(raw_opt, true);
-              if (parse::trim(p.key) != "fps") continue;
-              const float v = parse::number<float>("fps", p.value, parse::trim(p.value));
-              if (v == 12.5f || v == 25.0f) meta_fps = v;
-            } catch (...) {
-            }
-          }
-        }
       }
     } catch (const parse::ValidationError&) {
       throw;
     } catch (...) {
     }
   }
-  return meta_fps;
+  return read_metadata_fps(st);
+}
+
+void check_decode_cancel(const std::atomic<bool>* cancel_flag) {
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+    throw model::CancelledError("render cancelled");
+  }
 }
 
 }  // namespace
@@ -96,34 +92,48 @@ VaeCleanup::~VaeCleanup() noexcept {
 }
 
 VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, int lat_t, int lat_h, int lat_w,
-                         int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream) {
+                         int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream,
+                         const std::atomic<bool>* cancel_flag, int tile_px, std::size_t vram_cap_bytes) {
   TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0 && tail >= 0, "magi2::decode::video_latent: invalid dimensions");
+  check_decode_cancel(cancel_flag);
   const auto& config = vae.config();
   const int height = lat_h * config.spatial_compression_ratio;
   const int width = lat_w * config.spatial_compression_ratio;
   const int dec_frames = tela::magi2::TurboVAED::output_frames(lat_t);
   const std::size_t hw = checked::mul(std::size_t(height), std::size_t(width));
   const std::size_t frame_rgb_bytes = checked::mul(std::size_t(k_rgb_channels), hw);
-  const std::size_t ws_bytes = vae.streaming_scratch_bytes(lat_h, lat_w);
 
   const int max_chunk_frames = std::min(
       dec_frames,
       tela::magi2::turbo_vaed_max_keep_frames(config.first_chunk_size, config.step_size,
                                               config.temporal_compression_ratio));
   const std::size_t chunk_u8_bytes = checked::mul(std::size_t(max_chunk_frames), frame_rgb_bytes);
-  const std::size_t o_u8 = checked::round_up(ws_bytes, k_arena_align_bytes);
-  codec_arena.ensure(checked::add(o_u8, checked::round_up(chunk_u8_bytes, k_arena_align_bytes)));
+  int eff_tile = tile_px;
+  if (eff_tile <= 0) {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), vram_cap_bytes, chunk_u8_bytes);
+    eff_tile = vram::pick_spatial_tile(height, width, avail, wan_vae::k_spatial_tile_candidates,
+                                       [&](int t) { return vae.streaming_scratch_bytes(lat_h, lat_w, t); });
+  }
+  const std::size_t ws_bytes = vae.streaming_scratch_bytes(lat_h, lat_w, eff_tile);
+  const std::size_t o_u8 = checked::round_up(ws_bytes, k_vram_align_bytes);
+  codec_arena.ensure(checked::add(o_u8, checked::round_up(chunk_u8_bytes, k_vram_align_bytes)));
   auto* d_chunk_u8 = reinterpret_cast<std::uint8_t*>(codec_arena.at(o_u8));
 
   const int total_frames = dec_frames + tail;
+  const std::size_t total_frame_bytes = checked::mul(std::size_t(total_frames), frame_rgb_bytes);
+  gpu::require_host_memory(total_frame_bytes, "magi2 decoded video frames");
+
   VideoFrames out{};
   out.frame_count = total_frames;
   out.width = width;
   out.height = height;
-  out.frames.resize(checked::mul(std::size_t(total_frames), frame_rgb_bytes));
+  out.frames.resize(total_frame_bytes);
 
   int decoded_frames = 0;
   auto on_chunk = [&](const tela::magi2::DecodeChunk& chunk) {
+    check_decode_cancel(cancel_flag);
     TELA_CHECK(chunk.rgb_tchw_dev != nullptr && chunk.frame_begin == decoded_frames && chunk.frame_count > 0 &&
                    chunk.frame_count <= max_chunk_frames && chunk.frame_begin + chunk.frame_count <= dec_frames,
                "magi2::decode::video_latent: chunk frame range out of bounds");
@@ -132,10 +142,11 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
     std::uint8_t* dst = out.frames.data() + checked::mul(std::size_t(chunk.frame_begin), frame_rgb_bytes);
     stage.download(dst, d_chunk_u8, chunk_bytes, stream);
     decoded_frames += chunk.frame_count;
+    check_decode_cancel(cancel_flag);
   };
 
   nn::Ctx dctx = nn::Ctx::over(codec_arena.at(0), ws_bytes, stream);
-  vae.decode_streaming(dctx, d_vid_lat, lat_t, lat_h, lat_w, on_chunk, stream);
+  vae.decode_streaming(dctx, d_vid_lat, lat_t, lat_h, lat_w, on_chunk, stream, eff_tile);
   TELA_CHECK(decoded_frames == dec_frames, "magi2::decode::video_latent: incomplete frame decode");
 
   for (int extra = 0; extra < tail; ++extra) {
@@ -149,13 +160,23 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
 }
 
 std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_lat, int n_audio,
-                                Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream) {
+                                Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream,
+                                const std::atomic<bool>* cancel_flag, std::size_t vram_cap_bytes) {
+  check_decode_cancel(cancel_flag);
   const int samples = vae.config().output_samples(n_audio);
   const std::size_t out_floats = checked::mul(std::size_t(2), std::size_t(samples));
   const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
   const std::size_t ws_bytes = vae.scratch_bytes(n_audio);
-  const std::size_t o_ws = checked::round_up(out_bytes, 256u);
-  codec_arena.ensure(checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
+  const std::size_t o_ws = checked::round_up(out_bytes, k_vram_align_bytes);
+  const std::size_t need_vram = checked::add(o_ws, checked::round_up(ws_bytes, k_vram_align_bytes));
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const std::size_t usable_vram = vram::usable_bytes(dev, codec_arena.capacity(), vram_cap_bytes, 0);
+  TELA_CHECK(need_vram <= usable_vram,
+             "magi2::decode::audio_latent: requires " + std::to_string(need_vram >> 20) + " MiB VRAM, only " +
+                 std::to_string(usable_vram >> 20) + " MiB usable");
+  gpu::require_host_memory(checked::mul(std::size_t(2), out_bytes), "magi2 decoded audio pcm");
+  codec_arena.ensure(need_vram);
 
   auto* d_stereo = reinterpret_cast<float*>(codec_arena.at(0));
   void* d_ws = codec_arena.at(o_ws);
@@ -163,6 +184,7 @@ std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_l
   vae.decode(actx, d_aud_lat, n_audio, d_stereo, stream);
   std::vector<float> planar(out_floats);
   stage.download(planar.data(), d_stereo, out_bytes, stream);
+  check_decode_cancel(cancel_flag);
 
   std::vector<float> interleaved(out_floats);
   for (int i = 0; i < samples; ++i) {
@@ -174,28 +196,26 @@ std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_l
 
 OutputKind classify_output(const fs::path& output) {
   const std::string ext = parse::ascii_lower(parse::utf8_from_path(output.extension()));
-  if (ext == ".safetensors") return OutputKind::latent;
-  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp") return OutputKind::image;
-  if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi") return OutputKind::video;
+  switch (engine::classify_media_extension(ext)) {
+    case engine::MediaKind::latent: return OutputKind::latent;
+    case engine::MediaKind::image: return OutputKind::image;
+    case engine::MediaKind::video: return OutputKind::video;
+    case engine::MediaKind::unknown: break;
+  }
   throw parse::ValidationError(
       "magi2 decode: unsupported output extension '" + ext +
-          "' (expected .mp4/.mov/.mkv/.webm/.avi, .png/.jpg/.webp, or .safetensors)",
+          "' (expected .mp4/.mov/.mkv/.webm/.avi, .png/.jpg/.webp/.bmp, or .safetensors)",
       "output");
 }
 
 namespace {
 
-int probe_video_channels(const fs::path& turbo_vae_path) noexcept {
+int probe_video_channels(const fs::path& turbo_vae_path) {
   const int fallback = tela::magi2::TurboVAEDConfig{}.latent_channels;
   if (turbo_vae_path.empty()) return fallback;
-  try {
-    const Safetensors vae_st(turbo_vae_path);
-    if (tela::magi2::is_turbo_vaed_checkpoint(vae_st)) {
-      return tela::magi2::TurboVAEDConfig::load(vae_st, turbo_vae_path).latent_channels;
-    }
-  } catch (...) {
-  }
-  return fallback;
+  const Safetensors vae_st(turbo_vae_path);
+  if (!tela::magi2::is_turbo_vaed_checkpoint(vae_st)) return fallback;
+  return tela::magi2::TurboVAEDConfig::load(vae_st, turbo_vae_path).latent_channels;
 }
 
 LatentSegment read_segment(const Safetensors& st, std::size_t idx, int expected_video_channels,
@@ -310,14 +330,14 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
     LatentSegment seg = read_segment(st, i, expected_video_channels, expected_audio_channels);
     if (i == 0u) {
       fps = resolve_decode_fps(explicit_fps, st, seg.t, seg.audio_t);
-    } else {
+    } else if (!explicit_fps.has_value()) {
       if (meta_fps.has_value() && *meta_fps != fps) {
         throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " fps (" +
                                          std::to_string(*meta_fps) + ") disagrees with segment 0 fps (" +
                                          std::to_string(fps) + ")",
                                      "fps");
       }
-      if (!explicit_fps.has_value() && !meta_fps.has_value() && seg.audio_t > 0) {
+      if (!meta_fps.has_value() && seg.audio_t > 0) {
         const float inferred = resolve_decode_fps(std::nullopt, st, seg.t, seg.audio_t);
         if (inferred != fps) {
           throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " audio rate implies fps " +
@@ -361,11 +381,14 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                               reinterpret_cast<const std::byte*>(stitched.data.audio.data()),
                               stitched.data.audio.size() * sizeof(float)});
     }
+    const std::string fps_str = (fps == 12.5f) ? "12.5" : "25";
     const std::string tela_meta =
         nlohmann::json{{"family", "magi2"},
-                       {"options", nlohmann::json::array({fps == 12.5f ? "fps=12.5" : "fps=25"})}}
+                       {"fps", fps},
+                       {"options", nlohmann::json::array({"fps=" + fps_str})}}
             .dump();
-    const std::array<std::pair<std::string, std::string>, 2> meta = {{{"family", "magi2"}, {"tela", tela_meta}}};
+    const std::array<std::pair<std::string, std::string>, 3> meta = {
+        {{"family", "magi2"}, {"fps", fps_str}, {"tela", tela_meta}}};
     write_safetensors(req.output, views, meta);
     const int out_frames = tela::magi2::TurboVAED::output_frames(lat_t) + (lat_t > 1 ? tail_frames(fps) : 0);
     const double elapsed = engine::elapsed_ms(t0);
@@ -421,7 +444,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
     std::unique_ptr<tela::magi2::AudioVae> avae;
     VaeCleanup cleanup{stream, &tvae, &avae, &codec_arena, &lat_arena};
 
-    PinnedUploader stage("magi2_decode_stage");
+    PinnedUploader stage("magi2_decode_stage", PinnedUploader::k_min_slot_bytes);
     const std::size_t o_aud = checked::round_up(vid_bytes, 256u);
     lat_arena.ensure(checked::add(o_aud, checked::round_up(aud_bytes, 256u)));
     auto* d_vid_lat = reinterpret_cast<float*>(lat_arena.at(0));
@@ -439,7 +462,8 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                                    "inputs");
     }
     const int tail = (out_kind == OutputKind::image) ? 0 : tail_frames(fps);
-    video = video_latent(*tvae, d_vid_lat, lat_t, lat_h, lat_w, tail, codec_arena, stage, stream);
+    video = video_latent(*tvae, d_vid_lat, lat_t, lat_h, lat_w, tail, codec_arena, stage, stream, nullptr, 0,
+                         opts.vram_budget_bytes);
     tvae->free_vram(stream);
     tvae.reset();
     codec_arena.release();
@@ -452,7 +476,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                                          std::to_string(avae->config().latent_dim) + ")",
                                      "inputs");
       }
-      audio_pcm = audio_latent(*avae, d_aud_lat, n_audio, codec_arena, stage, stream);
+      audio_pcm = audio_latent(*avae, d_aud_lat, n_audio, codec_arena, stage, stream, nullptr, opts.vram_budget_bytes);
       avae->free_vram(stream);
       avae.reset();
       codec_arena.release();

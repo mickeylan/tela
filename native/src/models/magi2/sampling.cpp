@@ -4,9 +4,11 @@
 #include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
-#include "core/pinned_uploader.h"
-#include "core/scope_guard.h"
+#include "core/os.h"
+#include "core/ring.h"
+#include "models/magi2/kernels/ops.h"
 #include "models/magi2/options.h"
+#include "models/magi2/vram_plan.h"
 #include "plan/cache.h"
 #include "plan/plan.h"
 
@@ -14,8 +16,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
-#include <optional>
+#include <memory>
 #include <utility>
 
 namespace tela::models::magi2 {
@@ -49,81 +52,64 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   const bool need_apg_mom = need_cfg && gcfg.mode == model::CfgMode::apg && gcfg.apg_momentum != 0.0f;
   TELA_CHECK(!(req.start_step > 0 && need_apg_mom),
              "magi2 sampler: resume is unsupported when stateful APG momentum (apg_momentum != 0) is active");
-  const bool need_hist = model::history_count(sampler) > 0;
+  const int hist_count = model::history_count(sampler);
+  const bool need_hist = hist_count > 0;
+  const bool need_hist2 = hist_count > 1;
+  TELA_CHECK(!(req.start_step > 0 && need_hist2),
+             "magi2 sampler: resume is unsupported for 2-history samplers (unipc)");
   const bool need_sub = model::stage_count(sampler) > 1;
   const bool need_g_scratch = need_cfg || need_slg;
   const bool use_tea = (req.step_cache.step_cache == plan::StepCache::tea);
   const bool use_taylor = (req.step_cache.step_cache == plan::StepCache::taylor);
   const bool step_cache_active = use_tea || use_taylor;
 
-  std::size_t off = 0;
-  auto take = [&](std::size_t bytes) -> std::size_t {
-    off = checked::round_up(off, 256u);
-    const std::size_t cur = off;
-    off = checked::add(off, bytes);
-    return cur;
-  };
   const std::size_t vb = vid_elems * sizeof(float);
   const std::size_t ab = aud_elems * sizeof(float);
-  const std::size_t o_x0_v = take(vb);
-  const std::size_t o_x0_a = take(ab);
-  const std::size_t o_uncond_v = need_uncond ? take(vb) : 0u;
-  const std::size_t o_uncond_a = need_uncond ? take(ab) : 0u;
-  const std::size_t o_slg_v = need_slg ? take(vb) : 0u;
-  const std::size_t o_slg_a = need_slg ? take(ab) : 0u;
-  const std::size_t o_saved_v = need_saved ? take(vb) : 0u;
-  const std::size_t o_saved_a = need_saved ? take(ab) : 0u;
-  const std::size_t o_mom_v = need_apg_mom ? take(vb) : 0u;
-  const std::size_t o_mom_a = need_apg_mom ? take(ab) : 0u;
-  const std::size_t o_prev_v = need_hist ? take(vb) : 0u;
-  const std::size_t o_prev_a = need_hist ? take(ab) : 0u;
-  const std::size_t o_mid_x_v = need_sub ? take(vb) : 0u;
-  const std::size_t o_mid_x_a = need_sub ? take(ab) : 0u;
-  const std::size_t o_mid_d_v = need_sub ? take(vb) : 0u;
-  const std::size_t o_mid_d_a = need_sub ? take(ab) : 0u;
-  const std::size_t o_g_scratch_v = need_g_scratch ? take(model::guidance::k_scratch_bytes) : 0u;
-  const std::size_t o_g_scratch_a = need_g_scratch ? take(model::guidance::k_scratch_bytes) : 0u;
-  const std::size_t o_sc_prev_v = step_cache_active ? take(vb) : 0u;
-  const std::size_t o_sc_prev_a = step_cache_active ? take(ab) : 0u;
-  const std::size_t o_sc_prev2_v = use_taylor ? take(vb) : 0u;
-  const std::size_t o_sc_prev2_a = use_taylor ? take(ab) : 0u;
-  const std::size_t o_sc_sums = step_cache_active ? take(4u * sizeof(double)) : 0u;
-
-  const std::size_t total_scratch = checked::round_up(off, 256u);
-  if (scratch_arena.capacity() < total_scratch) scratch_arena.resize(total_scratch);
+  const SamplerArenaLayout lay = plan_sampler_arena(SamplerArenaSpec{
+      .vid_elems = vid_elems,
+      .aud_elems = aud_elems,
+      .sampler = sampler,
+      .cfg_scale = req.cfg_scale,
+      .guidance = gcfg,
+      .step_cache = req.step_cache.step_cache,
+  });
+  scratch_arena.ensure(lay.total_bytes);
 
   auto ptr_f32 = [&](std::size_t at, std::size_t bytes) -> float* {
     return bytes > 0u ? reinterpret_cast<float*>(scratch_arena.at(at)) : nullptr;
   };
-  auto* d_x0_v = ptr_f32(o_x0_v, vb);
-  auto* d_x0_a = ptr_f32(o_x0_a, ab);
-  auto* d_uncond_v = need_uncond ? ptr_f32(o_uncond_v, vb) : nullptr;
-  auto* d_uncond_a = need_uncond ? ptr_f32(o_uncond_a, ab) : nullptr;
-  auto* d_slg_v = need_slg ? ptr_f32(o_slg_v, vb) : nullptr;
-  auto* d_slg_a = need_slg ? ptr_f32(o_slg_a, ab) : nullptr;
-  auto* d_saved_v = need_saved ? ptr_f32(o_saved_v, vb) : nullptr;
-  auto* d_saved_a = need_saved ? ptr_f32(o_saved_a, ab) : nullptr;
-  auto* d_prev_v = need_hist ? ptr_f32(o_prev_v, vb) : nullptr;
-  auto* d_prev_a = need_hist ? ptr_f32(o_prev_a, ab) : nullptr;
-  auto* d_mid_x_v = need_sub ? ptr_f32(o_mid_x_v, vb) : nullptr;
-  auto* d_mid_x_a = need_sub ? ptr_f32(o_mid_x_a, ab) : nullptr;
-  auto* d_mid_d_v = need_sub ? ptr_f32(o_mid_d_v, vb) : nullptr;
-  auto* d_mid_d_a = need_sub ? ptr_f32(o_mid_d_a, ab) : nullptr;
-  auto* sc_prev_v = step_cache_active ? ptr_f32(o_sc_prev_v, vb) : nullptr;
-  auto* sc_prev_a = step_cache_active ? ptr_f32(o_sc_prev_a, ab) : nullptr;
-  auto* sc_prev2_v = use_taylor ? ptr_f32(o_sc_prev2_v, vb) : nullptr;
-  auto* sc_prev2_a = use_taylor ? ptr_f32(o_sc_prev2_a, ab) : nullptr;
-  auto* sc_sums_dev = step_cache_active ? reinterpret_cast<double*>(scratch_arena.at(o_sc_sums)) : nullptr;
+  auto* d_x0_v = ptr_f32(lay.x0_v, vb);
+  auto* d_x0_a = ptr_f32(lay.x0_a, ab);
+  auto* d_uncond_v = need_uncond ? ptr_f32(lay.uncond_v, vb) : nullptr;
+  auto* d_uncond_a = need_uncond ? ptr_f32(lay.uncond_a, ab) : nullptr;
+  auto* d_slg_v = need_slg ? ptr_f32(lay.slg_v, vb) : nullptr;
+  auto* d_slg_a = need_slg ? ptr_f32(lay.slg_a, ab) : nullptr;
+  auto* d_saved_v = need_saved ? ptr_f32(lay.saved_v, vb) : nullptr;
+  auto* d_saved_a = need_saved ? ptr_f32(lay.saved_a, ab) : nullptr;
+  auto* d_prev_v = need_hist ? ptr_f32(lay.prev_v, vb) : nullptr;
+  auto* d_prev_a = need_hist ? ptr_f32(lay.prev_a, ab) : nullptr;
+  auto* d_prev2_v = need_hist2 ? ptr_f32(lay.prev2_v, vb) : nullptr;
+  auto* d_prev2_a = need_hist2 ? ptr_f32(lay.prev2_a, ab) : nullptr;
+  auto* d_mid_x_v = need_sub ? ptr_f32(lay.mid_x_v, vb) : nullptr;
+  auto* d_mid_x_a = need_sub ? ptr_f32(lay.mid_x_a, ab) : nullptr;
+  auto* d_mid_d_v = need_sub ? ptr_f32(lay.mid_d_v, vb) : nullptr;
+  auto* d_mid_d_a = need_sub ? ptr_f32(lay.mid_d_a, ab) : nullptr;
+  auto* sc_prev_v = step_cache_active ? ptr_f32(lay.sc_prev_v, vb) : nullptr;
+  auto* sc_prev_a = step_cache_active ? ptr_f32(lay.sc_prev_a, ab) : nullptr;
+  auto* sc_prev2_v = use_taylor ? ptr_f32(lay.sc_prev2_v, vb) : nullptr;
+  auto* sc_prev2_a = use_taylor ? ptr_f32(lay.sc_prev2_a, ab) : nullptr;
+  auto* sc_sums_dev = step_cache_active ? reinterpret_cast<double*>(scratch_arena.at(lay.sc_sums)) : nullptr;
+  auto* sc_bad_dev = step_cache_active ? reinterpret_cast<std::int32_t*>(scratch_arena.at(lay.sc_bad_flag)) : nullptr;
 
   model::guidance::Workspace ws_v{};
   model::guidance::Workspace ws_a{};
   if (need_g_scratch) {
-    ws_v.scratch = reinterpret_cast<double*>(scratch_arena.at(o_g_scratch_v));
-    ws_a.scratch = reinterpret_cast<double*>(scratch_arena.at(o_g_scratch_a));
+    ws_v.scratch = reinterpret_cast<double*>(scratch_arena.at(lay.g_scratch_v));
+    ws_a.scratch = reinterpret_cast<double*>(scratch_arena.at(lay.g_scratch_a));
   }
   if (need_apg_mom) {
-    ws_v.apg_momentum = ptr_f32(o_mom_v, vb);
-    ws_a.apg_momentum = ptr_f32(o_mom_a, ab);
+    ws_v.apg_momentum = ptr_f32(lay.mom_v, vb);
+    ws_a.apg_momentum = ptr_f32(lay.mom_a, ab);
   }
 
   const bool video_active_for_guidance = !req.video_all_locked && vid_elems > 0u;
@@ -267,19 +253,20 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     }
   };
 
-  std::optional<PinnedUploader> sc_stage;
-  if (step_cache_active) sc_stage.emplace("magi2_step_cache");
+  std::unique_ptr<Pinned> sc_stage_pin;
+  if (step_cache_active) sc_stage_pin = try_pin(k_vram_align_bytes, os::host_pin_headroom_bytes());
   const bool sc_check_audio = audio_active_for_guidance;
   bool sc_have_prev = false;
   bool sc_have_prev2 = false;
   bool sc_have_metric = false;
   bool sc_pending_metric = false;
+  bool sc_pending_finite = false;
   int sc_consec_skips = 0;
   float sc_last_v_l1 = 0.0f;
   float sc_last_a_l1 = 0.0f;
   double sc_h_sums[4] = {};
 
-  bool has_hist = false;
+  int hist_len = 0;
   bool first_eval = (req.start_step == 0);
   if (req.start_step > 0 && need_hist) {
     TELA_CHECK(req.d_init_prev_vid != nullptr, "magi2 sampler: dpmpp_2m resume requires prev_x0_video");
@@ -288,7 +275,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       TELA_CHECK(req.d_init_prev_aud != nullptr, "magi2 sampler: dpmpp_2m resume requires prev_x0_audio");
       CUDA_CHECK(cudaMemcpyAsync(d_prev_a, req.d_init_prev_aud, ab, cudaMemcpyDeviceToDevice, stream));
     }
-    has_hist = true;
+    hist_len = 1;
   }
 
   for (int step = req.start_step; step < steps; ++step) {
@@ -300,7 +287,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     const bool skip_step =
         step_cache_active &&
         plan::should_skip_step(req.step_cache, step, steps, sc_last_v_l1, sc_have_metric, sc_have_prev2,
-                               sc_consec_skips, sc_last_a_l1, sc_check_audio);
+                               sc_consec_skips, sc_last_a_l1,
+                               sc_check_audio ? plan::AudioSkipMode::all_runs : plan::AudioSkipMode::off);
 
     if (skip_step) {
       if (use_tea) {
@@ -318,12 +306,12 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       const bool sub_v = model::has_substep(sampler, req.sched.video_ts, step);
       const bool sub_a = (aud_elems > 0u) && model::has_substep(sampler, req.sched.audio_ts, step);
       const model::StepCoeffs cv = model::step_coeffs(sampler, req.sched.video_ts, step, req.video_shift);
-      model::steps::linear(req.d_vid, d_x0_v, sub_v ? d_x0_v : (has_hist ? d_prev_v : nullptr), nullptr, nullptr,
-                           vid_elems, cv, stream);
+      model::steps::linear(req.d_vid, d_x0_v, sub_v ? d_x0_v : (hist_len >= 1 ? d_prev_v : nullptr),
+                           sub_v ? nullptr : (hist_len >= 2 ? d_prev2_v : nullptr), nullptr, vid_elems, cv, stream);
       if (aud_elems > 0u) {
         const model::StepCoeffs ca = model::step_coeffs(sampler, req.sched.audio_ts, step, req.audio_shift);
-        model::steps::linear(req.d_aud, d_x0_a, sub_a ? d_x0_a : (has_hist ? d_prev_a : nullptr), nullptr, nullptr,
-                             aud_elems, ca, stream);
+        model::steps::linear(req.d_aud, d_x0_a, sub_a ? d_x0_a : (hist_len >= 1 ? d_prev_a : nullptr),
+                             sub_a ? nullptr : (hist_len >= 2 ? d_prev2_a : nullptr), nullptr, aud_elems, ca, stream);
       }
     } else {
       eval_x0(req.d_vid, req.d_aud, sv, sa, step, false, first_eval, d_x0_v, d_x0_a);
@@ -331,6 +319,10 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       sc_consec_skips = 0;
 
       if (step_cache_active) {
+        CUDA_CHECK(cudaMemsetAsync(sc_bad_dev, 0, sizeof(std::int32_t), stream));
+        tela::magi2::ops::check_all_finite_f32(d_x0_v, vid_elems, sc_bad_dev, stream);
+        if (aud_elems > 0u) tela::magi2::ops::check_all_finite_f32(d_x0_a, aud_elems, sc_bad_dev, stream);
+        sc_pending_finite = true;
         if (sc_have_prev) {
           plan::rel_l1_accum_gpu(d_x0_v, sc_prev_v, vid_elems, sc_sums_dev, stream);
           if (sc_check_audio) {
@@ -380,11 +372,12 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
         }
       } else {
         const model::StepCoeffs cv = model::step_coeffs(sampler, req.sched.video_ts, step, req.video_shift);
-        model::steps::linear(req.d_vid, d_x0_v, has_hist ? d_prev_v : nullptr, nullptr, nullptr, vid_elems, cv, stream);
+        model::steps::linear(req.d_vid, d_x0_v, hist_len >= 1 ? d_prev_v : nullptr,
+                             hist_len >= 2 ? d_prev2_v : nullptr, nullptr, vid_elems, cv, stream);
         if (aud_elems > 0u) {
           const model::StepCoeffs ca = model::step_coeffs(sampler, req.sched.audio_ts, step, req.audio_shift);
-          model::steps::linear(req.d_aud, d_x0_a, has_hist ? d_prev_a : nullptr, nullptr, nullptr, aud_elems, ca,
-                               stream);
+          model::steps::linear(req.d_aud, d_x0_a, hist_len >= 1 ? d_prev_a : nullptr,
+                               hist_len >= 2 ? d_prev2_a : nullptr, nullptr, aud_elems, ca, stream);
         }
       }
     }
@@ -392,19 +385,44 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     rehold_locked(req.d_vid, req.d_aud);
 
     if (need_hist && step + 1 < steps) {
+      if (need_hist2) {
+        std::swap(d_prev_v, d_prev2_v);
+        if (aud_elems > 0u) std::swap(d_prev_a, d_prev2_a);
+      }
       CUDA_CHECK(cudaMemcpyAsync(d_prev_v, d_x0_v, vb, cudaMemcpyDeviceToDevice, stream));
       if (aud_elems > 0u) {
         CUDA_CHECK(cudaMemcpyAsync(d_prev_a, d_x0_a, ab, cudaMemcpyDeviceToDevice, stream));
       }
-      has_hist = true;
+      hist_len = std::min(hist_len + 1, hist_count);
     }
 
-    if (sc_pending_metric) {
-      sc_stage->download(sc_h_sums, sc_sums_dev, (sc_check_audio ? 4u : 2u) * sizeof(double), stream);
-      sc_last_v_l1 = static_cast<float>(sc_h_sums[0] / (sc_h_sums[1] + 1e-8));
-      if (sc_check_audio) sc_last_a_l1 = static_cast<float>(sc_h_sums[2] / (sc_h_sums[3] + 1e-8));
-      sc_have_metric = true;
-      sc_pending_metric = false;
+    if (sc_pending_metric || sc_pending_finite) {
+      constexpr std::size_t k_bad_pin_off = 4u * sizeof(double);
+      const std::size_t sc_bytes = (sc_check_audio ? 4u : 2u) * sizeof(double);
+      std::int32_t bad_flag = 0;
+      std::byte* pin_base = (sc_stage_pin && sc_stage_pin->data() != nullptr) ? sc_stage_pin->data() : nullptr;
+      if (sc_pending_metric) {
+        void* dst = pin_base ? static_cast<void*>(pin_base) : static_cast<void*>(sc_h_sums);
+        CUDA_CHECK(cudaMemcpyAsync(dst, sc_sums_dev, sc_bytes, cudaMemcpyDeviceToHost, stream));
+      }
+      if (sc_pending_finite) {
+        void* dst = pin_base ? static_cast<void*>(pin_base + k_bad_pin_off) : static_cast<void*>(&bad_flag);
+        CUDA_CHECK(cudaMemcpyAsync(dst, sc_bad_dev, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+      }
+      gpu::sync_download(stream);
+      if (sc_pending_finite) {
+        if (pin_base != nullptr) std::memcpy(&bad_flag, pin_base + k_bad_pin_off, sizeof(std::int32_t));
+        sc_pending_finite = false;
+        TELA_CHECK(bad_flag == 0,
+                   "magi2 sampler: non-finite x0 before step_cache update at step " + std::to_string(step));
+      }
+      if (sc_pending_metric) {
+        if (pin_base != nullptr) std::memcpy(sc_h_sums, pin_base, sc_bytes);
+        sc_last_v_l1 = static_cast<float>(sc_h_sums[0] / (sc_h_sums[1] + 1e-8));
+        if (sc_check_audio) sc_last_a_l1 = static_cast<float>(sc_h_sums[2] / (sc_h_sums[3] + 1e-8));
+        sc_have_metric = true;
+        sc_pending_metric = false;
+      }
     } else if (on_step || req.observer != nullptr) {
       gpu::sync_setup(stream);
     }
@@ -434,8 +452,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
           .audio_x0 = (aud_elems > 0u) ? d_x0_a : nullptr,
           .video_xt = req.d_vid,
           .audio_xt = (aud_elems > 0u) ? req.d_aud : nullptr,
-          .prev_x0_video = (need_hist && has_hist) ? d_prev_v : nullptr,
-          .prev_x0_audio = (need_hist && has_hist && aud_elems > 0u) ? d_prev_a : nullptr,
+          .prev_x0_video = (need_hist && hist_len >= 1) ? d_prev_v : nullptr,
+          .prev_x0_audio = (need_hist && hist_len >= 1 && aud_elems > 0u) ? d_prev_a : nullptr,
           .channels = req.vid_channels,
           .video_t = req.video_t,
           .video_h = req.video_h,

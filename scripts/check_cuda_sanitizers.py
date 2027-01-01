@@ -29,12 +29,40 @@ FAST_LABEL = gc.SANITIZER_FAST_LABEL
 KERNEL_LABEL = gc.SANITIZER_KERNEL_LABEL
 LIFECYCLE_LABEL = gc.SANITIZER_LIFECYCLE_LABEL
 
+# Upstream CUTLASS Sm80 DefaultGemmWithVisitor (tela::linear::int8) uses
+# SharedMemoryClearOption::kNone, leaving OOB M<128 SMEM rows unwritten and
+# predicated off in the epilogue. Scope initcheck to global memory only on
+# L0 targets that invoke it; all other kernels run full global+shared ("all").
+CUTLASS_SM80_INITCHECK_GLOBAL_TESTS: frozenset[str] = frozenset({
+    "ideogram4_ops_and_vae",
+    "kernels_epilogue_matrix",
+    "kernels_fuzz",
+    "kernels_int8_rope",
+    "kernels_linear_int8",
+    "kernels_linear_matrix",
+    "kernels_linear_norm",
+    "lora_sigma_gate",
+    "relayvsr_dit_and_flash_vae",
+    "seedvr2_dit_and_graph",
+    "text_encoder_kernels",
+    "vae_dec_fp16",
+})
+
+# Negative CUDA API tests that intentionally pass invalid device indices
+# (e.g. cudaGetDeviceProperties(-1)) and clear cudaGetLastError(). Suppress
+# API-error reporting on memcheck only for these targets while keeping full
+# memory-access and leak checking active.
+MEMCHECK_NEGATIVE_API_TESTS: frozenset[str] = frozenset({
+    "gpu_read",
+})
+
 
 @dataclass(frozen=True)
 class DiscoveredTest:
     name: str
     command: tuple[str, ...]
     tier: str = "kernel"
+    is_fast: bool = False
     skip_return_code: int = 77
     working_directory: str | None = None
 
@@ -97,30 +125,27 @@ def tools_for_test(test: DiscoveredTest, explicit_tools: list[str] | None, full:
 
 def parse_ctest_json(payload: dict) -> list[DiscoveredTest]:
     raw_entries = [e for e in payload.get("tests", []) if str(e.get("name", ""))]
-    parsed_props: list[tuple[dict, set[str], dict]] = []
+    tests: list[DiscoveredTest] = []
+    unlabeled: list[str] = []
+    ambiguous: list[str] = []
     for entry in raw_entries:
+        name = str(entry.get("name", ""))
         props = {p.get("name"): p.get("value") for p in entry.get("properties", []) if isinstance(p, dict)}
         labels = set(props.get("LABELS") or [])
-        parsed_props.append((entry, labels, props))
-
-    has_explicit_tiers = any(
-        (KERNEL_LABEL in lbls or LIFECYCLE_LABEL in lbls) for _, lbls, _ in parsed_props
-    )
-    has_fast_labels = any(FAST_LABEL in lbls for _, lbls, _ in parsed_props)
-
-    tests: list[DiscoveredTest] = []
-    for entry, labels, props in parsed_props:
-        name = str(entry.get("name", ""))
+        has_kernel = KERNEL_LABEL in labels
+        has_lifecycle = LIFECYCLE_LABEL in labels
+        if has_kernel and has_lifecycle:
+            ambiguous.append(name)
+            continue
+        if has_lifecycle:
+            tier = "lifecycle"
+        elif has_kernel:
+            tier = "kernel"
+        else:
+            unlabeled.append(name)
+            continue
         raw_cmd = entry.get("command") or []
         cmd = tuple(str(x) for x in raw_cmd)
-        if LIFECYCLE_LABEL in labels and KERNEL_LABEL not in labels:
-            tier = "lifecycle"
-        elif KERNEL_LABEL in labels:
-            tier = "kernel"
-        elif not has_explicit_tiers and has_fast_labels:
-            tier = "kernel" if FAST_LABEL in labels else "lifecycle"
-        else:
-            tier = "kernel"
         skip_rc_raw = props.get("SKIP_RETURN_CODE", 77)
         try:
             skip_rc = int(skip_rc_raw)
@@ -132,9 +157,18 @@ def parse_ctest_json(payload: dict) -> list[DiscoveredTest]:
                 name=name,
                 command=cmd,
                 tier=tier,
+                is_fast=(FAST_LABEL in labels),
                 skip_return_code=skip_rc,
                 working_directory=str(workdir) if workdir else None,
             )
+        )
+    if ambiguous:
+        raise RuntimeError(
+            f"ambiguous sanitizer tier labels (both {KERNEL_LABEL} and {LIFECYCLE_LABEL}): {', '.join(ambiguous)}"
+        )
+    if unlabeled:
+        raise RuntimeError(
+            f"L0 test(s) missing explicit {KERNEL_LABEL}/{LIFECYCLE_LABEL} CTest label: {', '.join(unlabeled)}"
         )
     return tests
 
@@ -155,11 +189,18 @@ def filter_tests(tests: list[DiscoveredTest], pattern: str | None) -> list[Disco
     return out
 
 
+def resolve_initcheck_space(test: DiscoveredTest, mode: str) -> str:
+    if mode != "auto":
+        return mode
+    return "global" if test.name in CUTLASS_SM80_INITCHECK_GLOBAL_TESTS else "all"
+
+
 def build_sanitizer_cmd(
     sanitizer: str,
     test: DiscoveredTest,
     tool: str,
     full: bool,
+    initcheck_space: str = "auto",
 ) -> list[str]:
     cmd = [
         sanitizer,
@@ -172,9 +213,13 @@ def build_sanitizer_cmd(
     ]
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
+        if test.name in MEMCHECK_NEGATIVE_API_TESTS:
+            cmd += ["--report-api-errors", "no"]
     elif tool == "initcheck":
-        cmd += ["--initcheck-address-space", "all"]
+        cmd += ["--initcheck-address-space", resolve_initcheck_space(test, initcheck_space)]
     cmd.extend(test.command)
+    if test.is_fast and "--fast" not in test.command:
+        cmd.append("--fast")
     return cmd
 
 
@@ -184,8 +229,9 @@ def run_one(
     tool: str,
     full: bool,
     timeout_s: int,
+    initcheck_space: str = "auto",
 ) -> RunResult:
-    cmd = build_sanitizer_cmd(sanitizer, test, tool, full)
+    cmd = build_sanitizer_cmd(sanitizer, test, tool, full, initcheck_space=initcheck_space)
     bin_name = Path(test.command[0]).name if test.command else test.name
     t0 = time.monotonic()
     try:
@@ -230,16 +276,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--tools",
         default=None,
-        help="Comma-separated compute-sanitizer tools (default: kernel/sanitizer_fast=4 tools, lifecycle=memcheck)",
+        help="Comma-separated compute-sanitizer tools (default: kernel=4 tools, lifecycle=memcheck,initcheck)",
     )
     ap.add_argument(
         "--full",
         action="store_true",
-        help="Full sweep: enable memcheck --leak-check full (kernel=4 tools, lifecycle=memcheck)",
+        help="Full sweep: enable memcheck --leak-check full (kernel=4 tools, lifecycle=memcheck,initcheck)",
     )
     ap.add_argument("--filter", dest="pattern", help="Regex filter over CTest names or binary names")
     ap.add_argument("--label", default="l0", help="CTest label to discover (default: l0)")
     ap.add_argument("--timeout", type=int, default=180, help="Per-invocation timeout in seconds (default: 180)")
+    ap.add_argument(
+        "--initcheck-space",
+        choices=("auto", "global", "shared", "all"),
+        default="auto",
+        help="Address space for initcheck (default: auto -> 'all' for custom kernels, 'global' for CUTLASS Sm80 allowlist)",
+    )
     ap.add_argument("--allow-missing", action="store_true", help="Skip tests whose binaries are not built yet (forbidden in CI)")
     ap.add_argument("--list", action="store_true", help="List discovered/filtered tests and exit")
     ap.add_argument("--json", dest="json_out", help="Write structured results JSON to path")
@@ -273,7 +325,8 @@ def main(argv: list[str] | None = None) -> int:
         for t in tests:
             target = Path(t.command[0]).name if t.command else "<unbuilt>"
             t_tools = ",".join(tools_for_test(t, explicit_tools, args.full))
-            print(f"{t.name} ({target}) [{t.tier}: {t_tools}]")
+            tier_tag = f"{t.tier}+fast" if t.is_fast else t.tier
+            print(f"{t.name} ({target}) [{tier_tag}: {t_tools}]")
         return 0
 
     sanitizer = find_sanitizer()
@@ -306,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
         run_tools = tools_for_test(t, explicit_tools, args.full)
         label = f"{t.name} [{t.tier}]"
         for tool in run_tools:
-            res = run_one(sanitizer, t, tool, args.full, args.timeout)
+            res = run_one(sanitizer, t, tool, args.full, args.timeout, initcheck_space=args.initcheck_space)
             results.append(res)
             if res.status == "PASS":
                 passed += 1
@@ -340,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                     "build_dir": str(build_dir),
                     "tools": explicit_tools or list(DEFAULT_PR_TOOLS),
                     "full": args.full,
+                    "initcheck_space": args.initcheck_space,
                     "passed": passed,
                     "skipped": skipped,
                     "failed": failed,

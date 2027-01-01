@@ -263,12 +263,23 @@ TierPlan plan_interleaved(std::span<const PieceSpec> pieces, const TierPlanInput
 
 }  // namespace
 
-Tier1Budget plan_tier1_budget(const Tier1BudgetInput& in) noexcept {
-  if (!in.allow_pin) return {};
-  const std::size_t ram_above_floor =
-      in.ram_avail_bytes > in.pin_headroom_bytes ? (in.ram_avail_bytes - in.pin_headroom_bytes) : 0;
-  const std::size_t raw_cap = std::min(in.pin_free_bytes, ram_above_floor);
-  const std::size_t runtime_res = std::min(in.runtime_reserve_bytes, raw_cap);
+Tier1Budget plan_tier1_budget(const os::HostBudget& host_budget, std::size_t runtime_reserve_bytes,
+                              std::size_t pin_headroom_bytes) noexcept {
+  if (!host_budget.allow_pin) return {};
+  std::size_t ram_above_floor = 0;
+  if (host_budget.total_bytes > 0) {
+    const os::HostMemInfo mem{host_budget.total_bytes, host_budget.avail_bytes, host_budget.avail_bytes, 0};
+    ram_above_floor = os::host_alloc_headroom_bytes(mem, host_budget.budget_cap_bytes);
+    if (pin_headroom_bytes > 0) {
+      ram_above_floor = std::min(ram_above_floor, vram::sat_sub(host_budget.avail_bytes, pin_headroom_bytes));
+    }
+  } else if (host_budget.avail_bytes == 0 && pin_headroom_bytes == 0) {
+    ram_above_floor = host_budget.pin_free_bytes;
+  } else {
+    ram_above_floor = vram::sat_sub(host_budget.avail_bytes, pin_headroom_bytes);
+  }
+  const std::size_t raw_cap = std::min(host_budget.pin_free_bytes, ram_above_floor);
+  const std::size_t runtime_res = std::min(runtime_reserve_bytes, raw_cap);
   return Tier1Budget{
       .host_pin_budget_bytes = raw_cap - runtime_res,
       .runtime_reserve_bytes = runtime_res,

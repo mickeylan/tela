@@ -6,6 +6,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
+#include "kernels/attn/spark/reblock.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -321,11 +323,18 @@ void test_router_guards_and_kv_sizing(cudaStream_t stream) {
               attn::SparkKernel::fp4_120a,
           "Blackwell MHA fp4 without sinks -> fp4_120a");
   attn::Args fp4_gqa{.rows = 257, .heads = 64, .path = attn::Path::mma_fp4, .kv_heads = 8};
-  require(attn::pick_spark_kernel(blackwell, fp4_gqa) == attn::SparkKernel::none,
-          "Blackwell fp4 with GQA fails closed");
+  require(attn::pick_spark_kernel(blackwell, fp4_gqa) == attn::SparkKernel::fp4_120a,
+          "Blackwell fp4 with GQA -> fp4_120a");
+  require(attn::pick_spark_kernel(ada, fp4_gqa) == attn::SparkKernel::none,
+          "Ada fp4 with GQA fails closed");
   attn::Args fp4_sinks{.rows = 257, .heads = 64, .path = attn::Path::mma_fp4, .sinks = &dummy_sink};
-  require(attn::pick_spark_kernel(blackwell, fp4_sinks) == attn::SparkKernel::none,
-          "Blackwell fp4 with sinks fails closed");
+  require(attn::pick_spark_kernel(blackwell, fp4_sinks) == attn::SparkKernel::fp4_120a,
+          "Blackwell fp4 with sinks -> fp4_120a");
+  attn::Args fp4_both{.rows = 257, .heads = 64, .path = attn::Path::mma_fp4, .kv_heads = 8, .sinks = &dummy_sink};
+  require(attn::pick_spark_kernel(blackwell, fp4_both) == attn::SparkKernel::fp4_120a,
+          "Blackwell fp4 with GQA+sinks -> fp4_120a");
+  require(attn::pick_spark_kernel(ampere, fp4_both) == attn::SparkKernel::none,
+          "Ampere fp4 with GQA+sinks fails closed");
 
   // Verify ZERO 8x KV buffer bloat in spark::carve & spark_bytes!
   constexpr int rows = 1025;
@@ -364,7 +373,7 @@ void test_router_guards_and_kv_sizing(cudaStream_t stream) {
   std::printf("pick_spark_kernel router + 8x KV sizing: k=%zu vs %zu, v_t=%zu vs %zu, total=%zu vs %zu B (PASS)\n",
               k_gqa, k_mha, vt_gqa, vt_mha, b_gqa.bytes, b_mha.bytes);
 
-  // Runtime fail-closed checks on mma_fp4 + GQA/sinks & bad kv_heads.
+  // Runtime fail-closed checks on non-Blackwell mma_fp4 & bad kv_heads.
   auto dummy = DeviceArray<__nv_bfloat16>::zeroed(256);
   auto perm = DeviceArray<std::int32_t>::zeroed(256);
   const attn::Source src{.q = dummy.get(), .k = dummy.get(), .v = dummy.get(), .row_stride = 64 * k_dim,
@@ -373,11 +382,13 @@ void test_router_guards_and_kv_sizing(cudaStream_t stream) {
   const attn::SparkArgs bad_fp4{.rows = 257, .heads = 64, .video_tokens = 257, .topk = 0.5f,
                                 .query_permutation = perm.get(), .key_permutation = perm.get(), .kv_heads = 8,
                                 .sinks = &dummy_sink};
-  require(!error_of([&] {
-             attn::spark::run_spark_ordered(src, bad_fp4, nullptr, dummy.get(), dummy.get(), attn::Path::mma_fp4,
-                                            stream);
-           }).empty(),
-          "run_spark_ordered rejects mma_fp4 with GQA+sinks fail-closed");
+  if (!gpu::read(0).has_fp4) {
+    require(!error_of([&] {
+               attn::spark::run_spark_ordered(src, bad_fp4, nullptr, dummy.get(), dummy.get(), attn::Path::mma_fp4,
+                                              stream);
+             }).empty(),
+            "run_spark_ordered rejects mma_fp4 on non-Blackwell fail-closed");
+  }
   attn::SparkArgs bad_div = bad_fp4;
   bad_div.kv_heads = 7;
   require(!error_of([&] {
@@ -395,6 +406,7 @@ void test_gqa_spark_oracles(Rng& rng, cudaStream_t stream) {
   const attn::Device dev = gpu::device(facts);
   std::vector<attn::Path> paths = {attn::Path::mma_int8};
   if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+  if (facts.has_fp4) paths.push_back(attn::Path::mma_fp4);
 
   const int seq_lens[] = {65, 257, 1025};
 
@@ -532,8 +544,8 @@ void test_gqa_spark_oracles(Rng& rng, cudaStream_t stream) {
           // At sinks=+20, output magnitude is ~1e-6; verify both near-zero and finite.
           require(m_vs_dense.max_abs <= 2e-4, "spark 100% sinks=+20 max_abs=" + std::to_string(m_vs_dense.max_abs));
         } else {
-          // FP8 dense vs FP8 spark uses slightly different V scaling; INT8 matches <= 2e-3 tightly.
-          const double dense_bar = (path == attn::Path::mma_fp8) ? 2.0e-2 : 2.0e-3;
+          // FP4 uses E2M1 quantization on Q/K/P/V (slightly different V scaling between dense and spark).
+          const double dense_bar = (path == attn::Path::mma_fp4) ? 0.08 : ((path == attn::Path::mma_fp8) ? 2.0e-2 : 2.0e-3);
           require(m_vs_dense.rel_l2 <= dense_bar,
                   "spark 100% vs dense S=" + std::to_string(rows) + " " + sc.name + " path=" +
                       std::to_string(int(path)) + " rel_l2=" + std::to_string(m_vs_dense.rel_l2));
@@ -593,16 +605,17 @@ void test_gqa_spark_oracles(Rng& rng, cudaStream_t stream) {
               sc.enabled ? &sinks_h : nullptr, sample_q);
           const Metrics m_sp = compare_bf16_vs_f64(got_sample, ref_sparse);
 
-          if (path == attn::Path::mma_int8 && (sc.mode == 0.0f)) {
-            std::printf("spark GQA(S=%4d %-10s path=int8 topk=%.2f): 100%%_vs_dense=%.5f | sparse_vs_fp64 rel_l2=%.5f cos=%.6f\n",
-                        rows, sc.name, topk, m_vs_dense.rel_l2, m_sp.rel_l2, m_sp.cos_sim);
+          if ((path == attn::Path::mma_int8 || path == attn::Path::mma_fp4) && (sc.mode == 0.0f)) {
+            std::printf("spark GQA(S=%4d %-10s path=%s topk=%.2f): 100%%_vs_dense=%.5f | sparse_vs_fp64 rel_l2=%.5f cos=%.6f\n",
+                        rows, sc.name, path == attn::Path::mma_fp4 ? "fp4 " : "int8", topk, m_vs_dense.rel_l2,
+                        m_sp.rel_l2, m_sp.cos_sim);
           }
 
           if (sc.enabled && sc.mode >= 20.0f) {
             require(m_sp.max_abs <= 2e-4, "sparse sinks=+20 max_abs=" + std::to_string(m_sp.max_abs));
           } else {
-            const double sp_rel_bar = (path == attn::Path::mma_fp8) ? 2.5e-2 : 5.0e-3;
-            const double sp_cos_bar = (path == attn::Path::mma_fp8) ? 0.9995 : 0.9999;
+            const double sp_rel_bar = (path == attn::Path::mma_fp4) ? 0.09 : ((path == attn::Path::mma_fp8) ? 2.5e-2 : 5.0e-3);
+            const double sp_cos_bar = (path == attn::Path::mma_fp4) ? 0.994 : ((path == attn::Path::mma_fp8) ? 0.9995 : 0.9999);
             require(m_sp.rel_l2 <= sp_rel_bar && m_sp.cos_sim >= sp_cos_bar,
                     "spark sparse vs fp64 S=" + std::to_string(rows) + " " + sc.name + " path=" +
                         std::to_string(int(path)) + " rel_l2=" + std::to_string(m_sp.rel_l2) +
@@ -610,7 +623,8 @@ void test_gqa_spark_oracles(Rng& rng, cudaStream_t stream) {
           }
 
           // Mutation kill-proofs + CUDA Graph capture parity on S=257 with active per-head sinks near LSE.
-          if (rows == 257 && sc.enabled && sc.mode == 0.0f && path == attn::Path::mma_int8) {
+          if (rows == 257 && sc.enabled && sc.mode == 0.0f &&
+              (path == attn::Path::mma_int8 || path == attn::Path::mma_fp4)) {
             std::vector<float> active_sinks_h(k_heads);
             const float lse_est = std::log(float(rows));
             for (int h = 0; h < k_heads; ++h) {
@@ -642,9 +656,11 @@ void test_gqa_spark_oracles(Rng& rng, cudaStream_t stream) {
             const Metrics m_act = compare_bf16_vs_f64(
                 act_sample, fp64_spark_gqa_oracle(q_h, k_h, v_h, q_perm_h, k_perm_h, keys_h, kcnt_h, unrt_h, rows,
                                                   k_heads, k_kv_heads, rows, &active_sinks_h, sample_q));
-            std::printf("spark GQA(S= 257 active_sinks path=int8 topk=0.50): vs_fp64 rel_l2=%.5f cos=%.6f\n",
-                        m_act.rel_l2, m_act.cos_sim);
-            require(m_act.rel_l2 <= 5.0e-3 && m_act.cos_sim >= 0.9999,
+            std::printf("spark GQA(S= 257 active_sinks path=%s topk=0.50): vs_fp64 rel_l2=%.5f cos=%.6f\n",
+                        path == attn::Path::mma_fp4 ? "fp4 " : "int8", m_act.rel_l2, m_act.cos_sim);
+            const double act_rel_bar = (path == attn::Path::mma_fp4) ? 0.09 : 5.0e-3;
+            const double act_cos_bar = (path == attn::Path::mma_fp4) ? 0.994 : 0.9999;
+            require(m_act.rel_l2 <= act_rel_bar && m_act.cos_sim >= act_cos_bar,
                     "active_sinks vs fp64 rel_l2=" + std::to_string(m_act.rel_l2));
 
             const double m_gqa = compare_bf16_vs_f64(
@@ -751,6 +767,7 @@ void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
   const attn::Device dev = gpu::device(facts);
   std::vector<attn::Path> paths = {attn::Path::mma_int8};
   if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+  if (facts.has_fp4) paths.push_back(attn::Path::mma_fp4);
 
   auto fill_qkv = [&](int rows) {
     std::vector<__nv_bfloat16> q_h(sz(rows, k_heads * k_dim));
@@ -801,7 +818,8 @@ void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
     const DeviceArray<std::int32_t> id_pq_d(id_perm_q), id_pk_d(id_perm_k), pq_d(perm_q), pk_d(perm_k);
     auto out_d = DeviceArray<__nv_bfloat16>::guarded(sz(rows, k_heads * k_dim), 4096);
 
-    const std::size_t ws_bytes = attn::workspace_bytes(attn::Path::mma_int8, rows, k_heads, rows, k_kv_heads);
+    const std::size_t ws_bytes = std::max(attn::workspace_bytes(attn::Path::mma_int8, rows, k_heads, rows, k_kv_heads),
+                                          attn::workspace_bytes(attn::Path::mma_fp4, rows, k_heads, rows, k_kv_heads));
     auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
 
     for (attn::Path path : paths) {
@@ -905,14 +923,17 @@ void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
         gpu::sync_download(stream);
         const std::vector<__nv_bfloat16> odd_full_h = out_d.download();
 
+        const double odd_rel_bar = (path == attn::Path::mma_fp4) ? 1.5e-2 : 5.0e-3;
+        const double odd_cos_bar = (path == attn::Path::mma_fp4) ? 0.9998 : 0.99999;
+
         attn::Plan odd_500 = odd_full;
         odd_500.rows.active_rows = odd_video;
         out_d.poison_nan(stream);
         attn::attend(a, odd_500, stream);
         gpu::sync_download(stream);
         out_d.check_guards("spark_active_odd_500");
-        verify_active_prefix_and_poison_tail(out_d.download(), odd_full_h, odd_video, rows, k_heads, 5.0e-3, 0.99999,
-                                             false, "spark_active_odd_500");
+        verify_active_prefix_and_poison_tail(out_d.download(), odd_full_h, odd_video, rows, k_heads, odd_rel_bar,
+                                             odd_cos_bar, false, "spark_active_odd_500");
 
         std::vector<__nv_bfloat16> q_z450_h = q_h;
         const __nv_bfloat16 zero_bf16 = bf16::from_f32<__nv_bfloat16>(0.0f);
@@ -931,8 +952,8 @@ void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
         attn::attend(a, odd_450, stream);
         gpu::sync_download(stream);
         out_d.check_guards("spark_active_odd_450");
-        verify_active_prefix_and_poison_tail(out_d.download(), odd_z450_h, 450, rows, k_heads, 5.0e-3, 0.99999, false,
-                                             "spark_active_odd_450");
+        verify_active_prefix_and_poison_tail(out_d.download(), odd_z450_h, 450, rows, k_heads, odd_rel_bar, odd_cos_bar,
+                                             false, "spark_active_odd_450");
       }
 
       // 4. Dense GQA active_dense_rows launch bound parity + poison tail check.
@@ -1016,29 +1037,358 @@ void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
   }
 }
 
+void verify_gqa_perm_bijection(const std::vector<std::int32_t>& k_perm, const std::vector<std::int32_t>& q_perm,
+                               int q_heads, int kv_heads, int tokens, bool require_non_identity,
+                               const std::string& label) {
+  const int group = q_heads / kv_heads;
+  require(k_perm.size() == sz(kv_heads, tokens) && q_perm.size() == sz(q_heads, tokens), label + ": perm size mismatch");
+  std::vector<std::uint8_t> seen(static_cast<std::size_t>(tokens), 0u);
+  int non_id_heads = 0;
+  for (int kh = 0; kh < kv_heads; ++kh) {
+    std::fill(seen.begin(), seen.end(), 0u);
+    int moved = 0;
+    const std::int32_t* row = k_perm.data() + sz(kh, tokens);
+    for (int t = 0; t < tokens; ++t) {
+      const std::int32_t v = row[t];
+      require(v >= 0 && v < tokens, label + ": out-of-range key_perm entry");
+      require(seen[static_cast<std::size_t>(v)] == 0u, label + ": duplicate key_perm entry");
+      seen[static_cast<std::size_t>(v)] = 1u;
+      if (v != t) ++moved;
+    }
+    if (moved > tokens / 4) ++non_id_heads;
+  }
+  if (require_non_identity) {
+    require(non_id_heads == kv_heads, label + ": expected non-identity clustering on all KV heads");
+  }
+  for (int qh = 0; qh < q_heads; ++qh) {
+    const std::int32_t* qrow = q_perm.data() + sz(qh, tokens);
+    const std::int32_t* krow = k_perm.data() + sz(qh / group, tokens);
+    for (int t = 0; t < tokens; ++t) {
+      require(qrow[t] == krow[t], label + ": query_perm[qh] != key_perm[qh/group]");
+    }
+  }
+}
+
+void test_gqa_spark_reblock(Rng& rng, cudaStream_t stream) {
+  constexpr int k_heads = 64;
+  constexpr int k_kv_heads = 8;
+  constexpr int k_sparse = 1280;  // 4 * 16 * 20 >= k_spark_min_sparse_rows (1088)
+  constexpr int k_rows = 1408;    // 1280 video + 128 dense tail tokens
+  constexpr std::array<int, 3> k_grid = {4, 16, 20};
+
+  const gpu::Facts facts = gpu::read(0);
+  const attn::Device dev = gpu::device(facts);
+  const attn::Path path = facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8;
+
+  // Fail-closed GQA reblock input guards.
+  {
+    const std::vector<std::int32_t> samples_h = attn::hilbert_samples(k_grid);
+    const DeviceArray<std::int32_t> samples_d(samples_h);
+    auto dummy_qkv = DeviceArray<__nv_bfloat16>::zeroed(256);
+    auto dummy_ws = DeviceArray<std::byte>::uninit(attn::reblock_bytes(k_sparse, k_kv_heads));
+    auto dummy_qp = DeviceArray<std::int32_t>::zeroed(sz(k_heads, k_sparse));
+    auto dummy_kp = DeviceArray<std::int32_t>::zeroed(sz(k_kv_heads, k_sparse));
+    const attn::Source dummy_src{.q = dummy_qkv.get(), .k = dummy_qkv.get(), .v = dummy_qkv.get(),
+                                 .row_stride = 1LL * k_heads * k_dim, .head_stride = k_dim,
+                                 .input = attn::Input::normed, .queries = k_rows,
+                                 .kv_row_stride = 1LL * k_kv_heads * k_dim};
+    const attn::Domain bad_div{.rows = nullptr, .samples = samples_d.get(), .video_tokens = k_sparse,
+                               .heads = k_kv_heads, .q_heads = 15};
+    require(!error_of([&] {
+               attn::reblock(dummy_src, bad_div, nullptr, dummy_ws.get(), dummy_qp.get(), dummy_kp.get(), stream);
+             }).empty(),
+            "reblock must reject non-divisible q_heads");
+    const attn::Domain bad_lt{.rows = nullptr, .samples = samples_d.get(), .video_tokens = k_sparse,
+                              .heads = k_kv_heads, .q_heads = 4};
+    require(!error_of([&] {
+               attn::reblock(dummy_src, bad_lt, nullptr, dummy_ws.get(), dummy_qp.get(), dummy_kp.get(), stream);
+             }).empty(),
+            "reblock must reject q_heads < heads");
+    const attn::Domain ok_gqa{.rows = nullptr, .samples = samples_d.get(), .video_tokens = k_sparse,
+                              .heads = k_kv_heads, .q_heads = k_heads};
+    require(!error_of([&] {
+               attn::reblock(dummy_src, ok_gqa, nullptr, dummy_ws.get(), dummy_qp.get(), dummy_qp.get(), stream);
+             }).empty(),
+            "reblock must reject aliased query_perm and key_perm in GQA mode");
+    auto dummy_k8 = DeviceArray<std::int8_t>::zeroed(256);
+    auto dummy_ks = DeviceArray<float>::zeroed(64);
+    require(!error_of([&] {
+               attn::reblock_chunked(dummy_qkv.get(), dummy_k8.get(), dummy_ks.get(), ok_gqa, dummy_ws.get(),
+                                     dummy_kp.get(), stream);
+             }).empty(),
+            "reblock_chunked must reject q_heads != heads");
+  }
+
+  // Build shuffled 16-cluster video keys/values + aligned queries so identity tiles mix all 16 clusters
+  // while GQA Spark-Reblock groups coherent keys into 64-token leaves.
+  constexpr int k_clusters = 16;
+  std::vector<int> cluster_of(k_sparse);
+  for (int t = 0; t < k_sparse; ++t) cluster_of[static_cast<std::size_t>(t)] = t % k_clusters;
+  for (int i = k_sparse - 1; i > 0; --i) {
+    const int j = std::min(i, static_cast<int>(rng.uniform(0.0, static_cast<double>(i + 1))));
+    std::swap(cluster_of[static_cast<std::size_t>(i)], cluster_of[static_cast<std::size_t>(j)]);
+  }
+
+  std::vector<float> k_proto(sz(k_kv_heads * k_clusters, k_dim));
+  std::vector<float> v_proto(sz(k_kv_heads * k_clusters, k_dim));
+  for (float& x : k_proto) x = static_cast<float>(rng.normal());
+  for (float& x : v_proto) x = static_cast<float>(rng.normal());
+
+  std::vector<__nv_bfloat16> q_h(sz(k_rows, k_heads * k_dim));
+  std::vector<__nv_bfloat16> k_h(sz(k_rows, k_kv_heads * k_dim));
+  std::vector<__nv_bfloat16> v_h(sz(k_rows, k_kv_heads * k_dim));
+  for (int r = 0; r < k_rows; ++r) {
+    const int c = (r < k_sparse) ? cluster_of[static_cast<std::size_t>(r)] : (r % k_clusters);
+    for (int kh = 0; kh < k_kv_heads; ++kh) {
+      const float* kp = k_proto.data() + (sz(kh, k_clusters) + static_cast<std::size_t>(c)) * k_dim;
+      const float* vp = v_proto.data() + (sz(kh, k_clusters) + static_cast<std::size_t>(c)) * k_dim;
+      for (int d = 0; d < k_dim; ++d) {
+        const float kv = 0.75f * kp[d] + 0.12f * static_cast<float>(rng.normal());
+        const float vv = 1.8f * vp[d] + 0.10f * static_cast<float>(rng.normal());
+        k_h[(sz(r, k_kv_heads) + sz(kh)) * k_dim + static_cast<std::size_t>(d)] = bf16::from_f32<__nv_bfloat16>(kv);
+        v_h[(sz(r, k_kv_heads) + sz(kh)) * k_dim + static_cast<std::size_t>(d)] = bf16::from_f32<__nv_bfloat16>(vv);
+      }
+      for (int g = 0; g < k_heads / k_kv_heads; ++g) {
+        const int qh = kh * (k_heads / k_kv_heads) + g;
+        for (int d = 0; d < k_dim; ++d) {
+          const float qv = 0.75f * kp[d] + 0.15f * static_cast<float>(rng.normal());
+          q_h[(sz(r, k_heads) + sz(qh)) * k_dim + static_cast<std::size_t>(d)] = bf16::from_f32<__nv_bfloat16>(qv);
+        }
+      }
+    }
+  }
+
+  std::vector<float> sinks_h(k_heads, -2.0f);
+  const std::vector<std::int32_t> samples_h = attn::hilbert_samples(k_grid);
+  const std::vector<std::int32_t> id_q_h = make_identity_perm(k_heads, k_sparse);
+  const std::vector<std::int32_t> id_k_h = make_identity_perm(k_kv_heads, k_sparse);
+
+  const DeviceArray<__nv_bfloat16> q_d(q_h), k_d(k_h), v_d(v_h);
+  const DeviceArray<float> sinks_d(sinks_h);
+  const DeviceArray<std::int32_t> samples_d(samples_h), id_q_d(id_q_h), id_k_d(id_k_h);
+  auto reblock_q_d = DeviceArray<std::int32_t>::guarded(sz(k_heads, k_sparse), 1024);
+  auto reblock_k_d = DeviceArray<std::int32_t>::guarded(sz(k_kv_heads, k_sparse), 1024);
+  auto out_d = DeviceArray<__nv_bfloat16>::guarded(sz(k_rows, k_heads * k_dim), 4096);
+
+  const std::size_t ws_bytes = attn::workspace_bytes(path, k_rows, k_heads, k_rows, k_kv_heads);
+  const std::size_t rb_bytes = attn::reblock_bytes(k_sparse, k_kv_heads);
+  require(ws_bytes >= rb_bytes, "GQA workspace_bytes must cover reblock_bytes(sparse, kv_heads)");
+  auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
+
+  attn::Args a{};
+  a.rows = k_rows;
+  a.heads = k_heads;
+  a.device = dev;
+  a.path = path;
+  a.workspace = ws_d.get();
+  a.workspace_bytes = ws_bytes;
+  a.out = out_d.get();
+  a.q = q_d.get();
+  a.k = k_d.get();
+  a.v = v_d.get();
+  a.kv_rows = k_rows;
+  a.kv_heads = k_kv_heads;
+  a.sinks = sinks_d.get();
+  a.center_v = false;
+
+  // 1. Exact dense reference.
+  {
+    attn::Args da = a;
+    da.path = (path == attn::Path::mma_int8) ? attn::Path::mma_int8_f16 : path;
+    const std::size_t dense_ws = attn::workspace_bytes(da.path, k_rows, k_heads, k_rows, k_kv_heads);
+    auto dws = DeviceArray<std::byte>::uninit(dense_ws);
+    da.workspace = dws.get();
+    da.workspace_bytes = dense_ws;
+    out_d.poison_nan(stream);
+    attn::attend(da, attn::Plan{.keys = attn::Keys::all, .rows = {.active_rows = k_rows}}, stream);
+    gpu::sync_download(stream);
+  }
+  const std::vector<__nv_bfloat16> dense_h = out_d.download();
+
+  // 2. Identity-order Spark (baseline before #709).
+  {
+    const attn::Plan p_id{.keys = attn::Keys::routed,
+                          .sparse_rows = k_sparse,
+                          .topk = 0.25f,
+                          .query_permutation = id_q_d.get(),
+                          .key_permutation = id_k_d.get(),
+                          .rows = {.active_rows = k_rows}};
+    out_d.poison_nan(stream);
+    attn::attend(a, p_id, stream);
+    gpu::sync_download(stream);
+  }
+  const std::vector<__nv_bfloat16> id_spark_h = out_d.download();
+
+  // 3. GQA Spark-Reblock + routed Spark reusing the exact same workspace.
+  const attn::Source rb_src = attn::source(a, k_rows);
+  const attn::Domain domain{
+      .rows = nullptr,
+      .samples = samples_d.get(),
+      .video_tokens = k_sparse,
+      .heads = k_kv_heads,
+      .q_heads = k_heads,
+  };
+  const attn::Plan p_rb{.keys = attn::Keys::routed,
+                        .sparse_rows = k_sparse,
+                        .topk = 0.25f,
+                        .query_permutation = reblock_q_d.get(),
+                        .key_permutation = reblock_k_d.get(),
+                        .rows = {.active_rows = k_rows}};
+  auto run_reblocked_spark = [&] {
+    attn::reblock(rb_src, domain, nullptr, ws_d.get(), reblock_q_d.get(), reblock_k_d.get(), stream);
+    attn::attend(a, p_rb, stream);
+  };
+  out_d.poison_nan(stream);
+  run_reblocked_spark();
+  gpu::sync_download(stream);
+  reblock_q_d.check_guards("gqa_reblock_q_perm");
+  reblock_k_d.check_guards("gqa_reblock_k_perm");
+  out_d.check_guards("gqa_reblock_out");
+
+  const std::vector<std::int32_t> k_perm_h = reblock_k_d.download();
+  const std::vector<std::int32_t> q_perm_h = reblock_q_d.download();
+  verify_gqa_perm_bijection(k_perm_h, q_perm_h, k_heads, k_kv_heads, k_sparse, true, "gqa_reblock_1280");
+
+  const std::vector<__nv_bfloat16> rb_spark_h = out_d.download();
+  const Metrics m_id = compare_bf16_pair(id_spark_h, dense_h);
+  const Metrics m_rb = compare_bf16_pair(rb_spark_h, dense_h);
+  std::printf("spark GQA reblock (S=%d sparse=%d Q=64:KV=8 topk=0.25): identity rel_l2=%.5f cos=%.6f -> reblock rel_l2=%.5f cos=%.6f\n",
+              k_rows, k_sparse, m_id.rel_l2, m_id.cos_sim, m_rb.rel_l2, m_rb.cos_sim);
+  require(m_rb.rel_l2 < m_id.rel_l2 * 0.25 && m_rb.cos_sim > m_id.cos_sim,
+          "GQA Spark-Reblock must strictly beat identity Spark (id=" + std::to_string(m_id.rel_l2) +
+              ", rb=" + std::to_string(m_rb.rel_l2) + ")");
+
+  // 4. Bit-exact CUDA Graph capture parity for reblock + attend combined.
+  verify_graph_capture_parity(stream, run_reblocked_spark, out_d, [&] { out_d.poison_nan(stream); });
+  std::printf("graph capture parity (GQA reblock + Spark attend): bit-exact PASS\n");
+
+  // 4b. Non-null permuted domain.rows in GQA mode produces valid bijection + GQA expansion.
+  {
+    const std::vector<std::int32_t> perm_rows_h = make_permuted_rows(rng, 1, k_sparse);
+    const DeviceArray<std::int32_t> perm_rows_d(perm_rows_h);
+    attn::Domain dom_rows = domain;
+    dom_rows.rows = perm_rows_d.get();
+    attn::reblock(rb_src, dom_rows, nullptr, ws_d.get(), reblock_q_d.get(), reblock_k_d.get(), stream);
+    gpu::sync_download(stream);
+    verify_gqa_perm_bijection(reblock_k_d.download(), reblock_q_d.download(), k_heads, k_kv_heads, k_sparse, true,
+                              "gqa_reblock_nonnull_rows");
+  }
+
+  // 5. Non-multiple-of-64 sparse_rows (rest > 0 aside path) + NaN-input safety (split_record OOB guard).
+  {
+    constexpr int k_odd_sparse = 1300;  // 20 * 64 + 20
+    const std::vector<std::int32_t> odd_samples_h = attn::hilbert_samples({1, 1, k_odd_sparse});
+    const DeviceArray<std::int32_t> odd_samples_d(odd_samples_h);
+    auto odd_qp = DeviceArray<std::int32_t>::guarded(sz(k_heads, k_odd_sparse), 1024);
+    auto odd_kp = DeviceArray<std::int32_t>::guarded(sz(k_kv_heads, k_odd_sparse), 1024);
+
+    std::vector<__nv_bfloat16> q_nan_h = q_h;
+    std::vector<__nv_bfloat16> k_nan_h = k_h;
+    const __nv_bfloat16 nan_bf16 = bf16::from_f32<__nv_bfloat16>(std::numeric_limits<float>::quiet_NaN());
+    // Poison KV-head 0 entirely with NaN and sprinkle NaNs into KV-head 3 & Q-heads 0..7.
+    for (int r = 0; r < k_odd_sparse; ++r) {
+      for (int d = 0; d < k_dim; ++d) {
+        k_nan_h[(sz(r, k_kv_heads) + 0u) * k_dim + static_cast<std::size_t>(d)] = nan_bf16;
+        if ((r & 3) == 0) k_nan_h[(sz(r, k_kv_heads) + 3u) * k_dim + static_cast<std::size_t>(d)] = nan_bf16;
+      }
+      for (int qh = 0; qh < 8; ++qh) {
+        q_nan_h[(sz(r, k_heads) + sz(qh)) * k_dim] = nan_bf16;
+      }
+    }
+    const DeviceArray<__nv_bfloat16> q_nan_d(q_nan_h), k_nan_d(k_nan_h);
+    const std::size_t odd_ws_bytes = attn::reblock_bytes(k_odd_sparse, k_kv_heads);
+    auto odd_ws = DeviceArray<std::byte>::uninit(odd_ws_bytes);
+    const attn::Source nan_src{.q = q_nan_d.get(), .k = k_nan_d.get(), .v = v_d.get(),
+                               .row_stride = 1LL * k_heads * k_dim, .head_stride = k_dim,
+                               .input = attn::Input::normed, .queries = k_rows,
+                               .kv_row_stride = 1LL * k_kv_heads * k_dim};
+    const attn::Domain odd_dom{.rows = nullptr, .samples = odd_samples_d.get(), .video_tokens = k_odd_sparse,
+                               .heads = k_kv_heads, .q_heads = k_heads};
+    attn::reblock(nan_src, odd_dom, nullptr, odd_ws.get(), odd_qp.get(), odd_kp.get(), stream);
+    gpu::sync_download(stream);
+    odd_qp.check_guards("gqa_reblock_nan_qp");
+    odd_kp.check_guards("gqa_reblock_nan_kp");
+    verify_gqa_perm_bijection(odd_kp.download(), odd_qp.download(), k_heads, k_kv_heads, k_odd_sparse, false,
+                              "gqa_reblock_nan_1300");
+    std::printf("reblock NaN-safety + rest>0 bijection (sparse=%d, Q=64:KV=8): PASS\n", k_odd_sparse);
+  }
+}
+
 }  // namespace
 
-int main() {
-  return run_gpu("magi2_spark_gqa_oracle", [] {
+int main(int argc, char** argv) {
+  bool reblock_only = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--reblock-only") == 0) reblock_only = true;
+  }
+  return run_gpu("magi2_spark_gqa_oracle", [&] {
     const std::size_t owned0 = ledger_device_owned_bytes();
     GpuContext ctx;
     Rng rng(0x5A2C60A3ULL);
 
     // Warm up allocator/context before VramScope check.
-    test_router_guards_and_kv_sizing(ctx.stream.get());
+    if (!reblock_only) {
+      test_router_guards_and_kv_sizing(ctx.stream.get());
+    }
 
-    for (const attn::Path p : {attn::Path::mma_int8, attn::Path::mma_fp8}) {
-      for (const int rows : {65, 257, 1025}) {
+    for (const attn::Path p : {attn::Path::mma_int8, attn::Path::mma_fp8, attn::Path::mma_fp4}) {
+      for (const int rows : {65, 257, 1025, 1408}) {
         const std::size_t ws = attn::workspace_bytes(p, rows, 64, rows, 8);
         const std::size_t sb = attn::spark_bytes(rows, 64, 8);
         require(ws >= sb, "GQA workspace_bytes must cover spark_bytes for rows=" + std::to_string(rows));
+        if (rows >= attn::k_spark_min_sparse_rows) {
+          const std::size_t rb = attn::reblock_bytes(rows, 8);
+          require(ws >= rb, "GQA workspace_bytes must cover reblock_bytes for rows=" + std::to_string(rows));
+        }
       }
+    }
+
+    // Pre-warm lazy CUDA module load for sm_120a FP4 kernels before VramScope's 4 MiB cudaMemGetInfo check.
+    if (const gpu::Facts f = gpu::read(0); f.has_fp4) {
+      constexpr int w_rows = 128, w_heads = 8, w_kv = 2;
+      auto wq = DeviceArray<__nv_bfloat16>::zeroed(sz(w_rows, w_heads * k_dim));
+      auto wk = DeviceArray<__nv_bfloat16>::zeroed(sz(w_rows, w_kv * k_dim));
+      auto wv = DeviceArray<__nv_bfloat16>::zeroed(sz(w_rows, w_kv * k_dim));
+      auto wo = DeviceArray<__nv_bfloat16>::zeroed(sz(w_rows, w_heads * k_dim));
+      auto wsink = DeviceArray<float>::zeroed(w_heads);
+      const std::vector<std::int32_t> idq = make_identity_perm(w_heads, w_rows);
+      const std::vector<std::int32_t> idk = make_identity_perm(w_kv, w_rows);
+      const DeviceArray<std::int32_t> dpq(idq), dpk(idk);
+      const std::size_t wws = attn::workspace_bytes(attn::Path::mma_fp4, w_rows, w_heads, w_rows, w_kv);
+      auto dws = DeviceArray<std::byte>::uninit(wws);
+      attn::Args wa{};
+      wa.rows = w_rows;
+      wa.heads = w_heads;
+      wa.device = gpu::device(f);
+      wa.path = attn::Path::mma_fp4;
+      wa.workspace = dws.get();
+      wa.workspace_bytes = wws;
+      wa.out = wo.get();
+      wa.q = wq.get();
+      wa.k = wk.get();
+      wa.v = wv.get();
+      wa.kv_rows = w_rows;
+      wa.kv_heads = w_kv;
+      wa.sinks = wsink.get();
+      attn::attend(wa, attn::Plan{.keys = attn::Keys::all, .rows = {.active_rows = w_rows}}, ctx.stream.get());
+      attn::attend(wa,
+                   attn::Plan{.keys = attn::Keys::routed,
+                              .sparse_rows = w_rows,
+                              .topk = 0.5f,
+                              .query_permutation = dpq.get(),
+                              .key_permutation = dpk.get(),
+                              .rows = {.active_rows = w_rows}},
+                   ctx.stream.get());
+      ctx.sync();
     }
 
     {
       VramScope vram;
-      test_gqa_spark_oracles(rng, ctx.stream.get());
-      test_gqa_spark_active_queries(rng, ctx.stream.get());
+      if (!reblock_only) {
+        test_gqa_spark_oracles(rng, ctx.stream.get());
+        test_gqa_spark_active_queries(rng, ctx.stream.get());
+      }
+      test_gqa_spark_reblock(rng, ctx.stream.get());
       ctx.sync();
       vram.check_clean("magi2_spark_gqa_oracle");
     }

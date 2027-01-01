@@ -125,6 +125,10 @@ inline RouteWork bind_route_work(void* scratch, std::size_t scratch_bytes, int m
 void topk(const float* logits_f32, const float* bias_f32, int tokens, std::int32_t* idx, float* wts,
           std::int32_t* counts, cudaStream_t stream, const Shape& shape, float weight_scale = 1.0f);
 
+void topk_batched(const float* logits_f32, const float* bias_f32, int heads, int tokens, int out_token_stride,
+                  std::int32_t* idx, float* wts, std::int32_t* counts, cudaStream_t stream, const Shape& shape,
+                  float weight_scale = 1.0f);
+
 void route(const std::int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 
 void wgemm_up(const ExpertWeight& weight, const __nv_bfloat16* x, int tokens, const RouteWork& work,
@@ -209,6 +213,8 @@ std::size_t asym_w4a8_up_act_workspace_bytes(const seppia::weights::MoeShape& sh
 
 std::size_t asym_w4a8_down_act_workspace_bytes(const seppia::weights::MoeShape& shape, int tokens) noexcept;
 
+std::size_t asym_w4a8_fused_act_bytes(const seppia::weights::MoeShape& shape, int tokens) noexcept;
+
 void unpack_up_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& shape, std::int8_t* w13_i8,
                          cudaStream_t stream);
 
@@ -224,6 +230,21 @@ void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::i
                                       int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
                                       void* act_workspace, std::size_t act_workspace_bytes, cudaStream_t stream,
                                       std::optional<W4A8TilePath> tile_path = std::nullopt);
+
+void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::int8_t* w13_i8,
+                                       const __nv_bfloat16* x, int tokens,
+                                       const seppia::kernels::moe::RouteWork& work, void* act_i8_buf,
+                                       std::size_t act_i8_bytes, void* act_workspace,
+                                       std::size_t act_workspace_bytes, cudaStream_t stream);
+
+void wgemm_down_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::int8_t* w2_i8,
+                                         const void* act_i8_buf, std::size_t act_i8_bytes, int tokens,
+                                         const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
+                                         cudaStream_t stream);
+
+void wgemm_down_asym_w4a8_direct_i8(const AsymW4A8Expert& expert, const void* act_i8_buf, std::size_t act_i8_bytes,
+                                    int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
+                                    cudaStream_t stream);
 
 void wgemm_up_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* x, int tokens,
                         const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act, void* workspace,

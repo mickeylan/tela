@@ -47,6 +47,7 @@ struct ForwardInput {
   int main_video_rows = 0;
   int main_audio_rows = 0;
   std::array<int, 3> sizes{};
+  std::array<int, 3> video_grid{};
   int fps_mode = 0;
   float sigma = 1.0f;
   bool spark_enabled = false;
@@ -86,6 +87,7 @@ struct GraphKey {
   bool spark_enabled = false;
   float spark_topk = 0.0f;
   std::uintptr_t spark_perm_ptr = 0;
+  std::array<int, 3> spark_video_grid{};
   int qkv_chunk = 0;
   int active_rows = 0;
   attn::Reuse reuse_mode = attn::Reuse::none;
@@ -136,8 +138,10 @@ class Dit {
   Dit& operator=(const Dit&) = delete;
 
   void prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
-                      const gpu::Profile& profile);
-  void realize_layout(const WorkloadShape& workload, cudaStream_t stream, std::span<const lora::File> loras = {});
+                      const gpu::Profile& profile, std::span<const lora::File> loras = {});
+  void set_planned_loras(std::span<const lora::File> files);
+  void realize_plan(const VramPlan& vp, const WeightBudgetConfig& budget, cudaStream_t stream,
+                    std::span<const lora::File> loras = {});
   void load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
             const gpu::Profile& profile, cudaStream_t stream, const WorkloadShape* workload = nullptr,
             std::span<const lora::File> loras = {});
@@ -151,19 +155,28 @@ class Dit {
   }
   void set_hessian_capture(HessianCapture* cap) noexcept { hessian_capture_ = cap; }
 
-  bool rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream);
-  bool shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream);
-  void free_vram(cudaStream_t stream);
+  bool rebudget(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream);
+  void release_phase_scratch(cudaStream_t stream) noexcept;
+  void park_unpinned(cudaStream_t stream) noexcept;
+  void free_vram(cudaStream_t stream) noexcept { park_unpinned(stream); }
   void release_vram(cudaStream_t stream) noexcept;
   void release_all() noexcept;
+
+  std::size_t moe_bytes_per_token() const noexcept;
+  std::size_t base_scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
+                                 int reuse_tail_rows = 0, int qkv_chunk = 0) const;
+  std::size_t planned_perm_bytes(int total_rows, bool spark_enabled, bool reuse_active = false) const;
+  std::size_t fixed_vram_bytes() const noexcept;
+  std::size_t phase_scratch_bytes() const noexcept;
+  VramPlan make_vram_plan(const WorkloadShape& wl, std::size_t extra_fixed_bytes, std::size_t owned_vram_bytes,
+                          const WeightBudgetConfig& budget) const;
 
   std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
                             int reuse_tail_rows = 0, int qkv_chunk = 0) const;
   std::size_t ring_bytes() const noexcept;
-  std::size_t workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                                     bool spark_enabled = false, int reuse_tail_rows = 0, int qkv_chunk = 0) const;
   void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
-                         int reuse_tail_rows = 0, int qkv_chunk = 0);
+                         int reuse_tail_rows = 0, int qkv_chunk = 0, int planned_moe_chunk = 0,
+                         int planned_ring_slots = 0);
   void forward(const ForwardInput& in, cudaStream_t stream);
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -214,10 +227,8 @@ class Dit {
   void clear_ring() noexcept;
   void release_arenas() noexcept;
   void ensure_sigma_slot();
-  void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
+  void ensure_spark_perm(int sparse_rows, std::array<int, 3> video_grid, cudaStream_t stream);
   void ensure_active_perm(int active_rows, cudaStream_t stream);
-  int compute_moe_token_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                              int reuse_tail_rows, int qkv_chunk) const noexcept;
   std::size_t scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
                                       int moe_chunk, int reuse_tail_rows = 0, int qkv_chunk = 0) const;
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
@@ -243,15 +254,18 @@ class Dit {
   Arena spark_perm_arena_;
   Arena active_perm_arena_;
   int spark_perm_rows_ = 0;
+  std::array<int, 3> spark_perm_grid_{};
+  std::size_t spark_key_perm_off_ = 0;
+  std::size_t spark_samples_off_ = 0;
   int active_perm_rows_ = 0;
   int ring_slots_ = 0;
   int moe_token_chunk_ = k_min_moe_token_chunk;
   std::unique_ptr<Ring> ring_;
   std::optional<RingKey> ring_key_;
   std::vector<LayerLoras> layer_loras_;
+  std::size_t planned_lora_bytes_ = 0;
   std::uint64_t lora_generation_ = 0;
 
-  cudaGraph_t graph_ = nullptr;
   cudaGraphExec_t graph_exec_ = nullptr;
   std::optional<GraphKey> graph_key_;
   int graph_captures_ = 0;

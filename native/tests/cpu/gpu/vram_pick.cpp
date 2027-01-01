@@ -249,6 +249,119 @@ void check_24gb_full_residency_regression() {
           "usable_with_floor must remain overflow-safe at SIZE_MAX");
 }
 
+void check_usable_device_vram_caps_and_owned() {
+  using tela::admission::Account;
+  using tela::cuda::DeviceUsableInput;
+  using tela::cuda::usable_device_vram_bytes;
+
+  // dev_acc.cap_bytes tighter than physical free must cap usable VRAM.
+  {
+    const std::size_t got = usable_device_vram_bytes(DeviceUsableInput{
+        .device_account = Account{.free_bytes = 22 * GiB, .cap_bytes = 12 * GiB},
+        .process_account = Account{.free_bytes = 22 * GiB},
+        .total_bytes = 24 * GiB,
+        .owned_bytes = 0,
+        .cap_bytes = 0,
+        .fixed_bytes = 0,
+        .is_wddm = false,
+    });
+    require(got == 12 * GiB - vram::k_max_safety_bytes,
+            "dev_acc.cap_bytes caps usable VRAM even when caller cap_bytes == 0 and proc_acc.cap_bytes unset");
+  }
+
+  // dev_acc.owned_bytes counts toward other_owned even if proc_acc.owned_bytes and observed_used_bytes are 0.
+  {
+    const std::size_t got = usable_device_vram_bytes(DeviceUsableInput{
+        .device_account = Account{.free_bytes = 18 * GiB, .owned_bytes = 6 * GiB, .cap_bytes = 12 * GiB},
+        .process_account = Account{.free_bytes = 18 * GiB, .owned_bytes = 0, .observed_used_bytes = 0},
+        .total_bytes = 24 * GiB,
+        .owned_bytes = 2 * GiB,
+        .cap_bytes = 0,
+        .fixed_bytes = 0,
+        .is_wddm = false,
+    });
+    // other_owned = max(0, 0, 6 GiB) - 2 GiB = 4 GiB; cap - other_owned = 12 - 4 = 8 GiB.
+    require(got == 8 * GiB, "dev_acc.owned_bytes subtracted from eff_cap after crediting caller owned_bytes");
+  }
+
+  // Tightest of caller cap_bytes, proc_acc.cap_bytes, and dev_acc.cap_bytes wins.
+  {
+    const std::size_t got = usable_device_vram_bytes(DeviceUsableInput{
+        .device_account = Account{.free_bytes = 22 * GiB, .owned_bytes = 1 * GiB, .cap_bytes = 16 * GiB},
+        .process_account = Account{.free_bytes = 22 * GiB, .owned_bytes = 2 * GiB, .cap_bytes = 10 * GiB},
+        .total_bytes = 24 * GiB,
+        .owned_bytes = 0,
+        .cap_bytes = 14 * GiB,
+        .fixed_bytes = 1 * GiB,
+        .is_wddm = false,
+    });
+    // eff_cap = min(14, 10, 16) = 10 GiB; other_owned = max(2 GiB, 512 MiB) = 2 GiB; usable = 10 - 2 - 1 = 7 GiB.
+    require(got == 7 * GiB, "tightest of dev_acc.cap_bytes, proc_acc.cap_bytes, and cap_bytes applies");
+  }
+
+  // WDDM steady floor (1280 MiB on 24 GiB) applies inside usable_device_vram_bytes.
+  {
+    const std::size_t got = usable_device_vram_bytes(DeviceUsableInput{
+        .device_account = Account{.free_bytes = 20 * GiB, .cap_bytes = 24 * GiB},
+        .process_account = Account{.free_bytes = 20 * GiB},
+        .total_bytes = 24 * GiB,
+        .owned_bytes = 0,
+        .cap_bytes = 0,
+        .fixed_bytes = 0,
+        .is_wddm = true,
+    });
+    require(got == 20 * GiB - 1280 * MiB, "WDDM startup_floor_bytes applies inside usable_device_vram_bytes");
+  }
+}
+
+void check_pick_spatial_tile_and_pcie_default() {
+  static_assert(vram::k_default_pcie_gbps == 24.0);
+  constexpr std::array<int, 4> k_desc{512, 384, 256, 128};
+  constexpr std::array<int, 4> k_asc{128, 256, 384, 512};
+
+  auto cost_of = [](int tile) noexcept -> std::size_t {
+    if (tile == 0) return 1600 * MiB;
+    if (tile == 512) return 900 * MiB;
+    if (tile == 384) return 550 * MiB;
+    if (tile == 256) return 300 * MiB;
+    return 120 * MiB;
+  };
+
+  int calls = 0;
+  auto counted = [&](int tile) -> std::size_t {
+    ++calls;
+    return cost_of(tile);
+  };
+
+  // nullopt -> untiled (0) with 0 measure calls.
+  require(vram::pick_spatial_tile(720, 1280, std::nullopt, k_desc, counted) == 0 && calls == 0,
+          "pick_spatial_tile(nullopt) returns 0 untiled without measuring");
+
+  // 0u -> smallest candidate (128), NEVER untiled (0), with 0 measure calls.
+  require(vram::pick_spatial_tile(720, 1280, std::size_t{0}, k_desc, counted) == 128 && calls == 0,
+          "pick_spatial_tile(0u) returns smallest candidate 128, never untiled");
+  require(vram::pick_spatial_tile(720, 1280, std::size_t{0}, k_asc, counted) == 128 && calls == 0,
+          "pick_spatial_tile(0u) ascending returns smallest candidate 128");
+
+  // Plenty -> untiled (0).
+  require(vram::pick_spatial_tile(720, 1280, 2000 * MiB, k_desc, cost_of) == 0,
+          "pick_spatial_tile plenty budget returns 0 untiled");
+
+  // Tight budgets select exact largest fitting candidate regardless of candidate order.
+  for (std::span<const int> cands : {std::span<const int>(k_desc), std::span<const int>(k_asc)}) {
+    require(vram::pick_spatial_tile(720, 1280, 1000 * MiB, cands, cost_of) == 512, "1000 MiB -> 512");
+    require(vram::pick_spatial_tile(720, 1280, 600 * MiB, cands, cost_of) == 384, "600 MiB -> 384");
+    require(vram::pick_spatial_tile(720, 1280, 350 * MiB, cands, cost_of) == 256, "350 MiB -> 256");
+    require(vram::pick_spatial_tile(720, 1280, 150 * MiB, cands, cost_of) == 128, "150 MiB -> 128");
+    require(vram::pick_spatial_tile(720, 1280, 50 * MiB, cands, cost_of) == 128,
+            "below smallest candidate still returns 128 (never untiled)");
+  }
+
+  // Frame smaller than smallest candidate stays untiled (0).
+  require(vram::pick_spatial_tile(96, 96, std::size_t{0}, k_desc, cost_of) == 0,
+          "frame smaller than smallest tile returns 0 untiled");
+}
+
 }
 
 int main() {
@@ -263,5 +376,7 @@ int main() {
     check_sat_sub_and_budget_from_raw();
     check_usable_with_floor_wddm_clamp();
     check_24gb_full_residency_regression();
+    check_usable_device_vram_caps_and_owned();
+    check_pick_spatial_tile_and_pcie_default();
   });
 }

@@ -19,6 +19,7 @@ namespace tela::plan {
 class ReuseCache;
 class ReblockCache;
 struct AdaptiveBoundary;
+struct TableStage;
 
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
 
@@ -37,6 +38,7 @@ struct Resources {
   std::unique_ptr<ReuseCache> cache;
   std::unique_ptr<AdaptiveBoundary> adaptive_boundaries;
   std::unique_ptr<ReblockCache> reblock_cache;
+  std::unique_ptr<TableStage> table_stage;
   StepCacheState step_cache;
 
   Resources();
@@ -51,6 +53,8 @@ Resources open(const Settings& settings);
 void close(Resources& resources);
 void release_caches(Resources& resources);
 void sync(const Resources& resources);
+std::size_t host_bytes(const Resources& resources) noexcept;
+std::size_t vram_bytes(const Resources& resources) noexcept;
 
 int reusable_begin(const plan::Layout& layout);
 
@@ -69,7 +73,8 @@ int effective_reuse_depth(const Settings& settings, const Position& at, int cach
 attn::Rows decide_rows(const Settings& settings, const Position& at);
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
-                      bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f, bool check_audio = false);
+                      bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f,
+                      AudioSkipMode audio_mode = AudioSkipMode::off);
 
 std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, const ModelDims& dims);
 std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout, int heads);
@@ -111,7 +116,7 @@ std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only);
 std::size_t state_bytes(const plan::Layout& layout, int heads);
 std::size_t scratch_bytes(const plan::Layout& layout, int heads);
 void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream,
-           bool active_samples_only = false);
+           bool active_samples_only = false, TableStage* stage = nullptr);
 SparkTables tables(const plan::Layout& layout, int heads, const void* spark_state);
 bool reuse_permutation(const Settings& settings, const Position& at, int warmup, bool cache_can_reuse);
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,

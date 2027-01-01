@@ -10,8 +10,8 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/pinned_uploader.h"
 #include "core/ring.h"
+#include "gpu/memory_plan.h"
 #include "gpu/profile.h"
 #include "gpu/seppia.h"
 #include "kernels/attn/gqa_prefill.h"
@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -192,11 +193,13 @@ struct Encoder::Impl {
   Arena scratch;
   std::array<std::unique_ptr<Pinned>, 2> stage_host;
   std::unique_ptr<Pinned> embed_host;
+  std::unique_ptr<Pinned> vision_io_stage;
   std::vector<detail::LayerDevice> layer_devs;
   std::array<std::byte*, 2> stream_layer_devs{nullptr, nullptr};
   const float* final_norm_dev = nullptr;
   bool weights_loaded = false;
-  detail::StreamMode stream_mode = detail::StreamMode::resident;
+  int ring_slots = 0;
+  std::size_t reserved_scratch_bytes = 0;
 
   Impl(checkpoint::Meta m, Config c, detail::ModelPlan p, std::optional<seppia::text::Tokenizer> tok, int layers,
        int dev, std::size_t budget)
@@ -221,11 +224,13 @@ struct Encoder::Impl {
     stage_host[0].reset();
     stage_host[1].reset();
     embed_host.reset();
+    vision_io_stage.reset();
     layer_devs.clear();
     stream_layer_devs = {nullptr, nullptr};
     final_norm_dev = nullptr;
     weights_loaded = false;
-    stream_mode = detail::StreamMode::resident;
+    ring_slots = 0;
+    reserved_scratch_bytes = 0;
   }
 
   std::size_t vram_bytes() const noexcept { return weight_heap.mapped_bytes() + scratch.capacity(); }
@@ -242,11 +247,20 @@ struct Encoder::Impl {
   }
 
   void ensure_weights_loaded(std::size_t scratch_reserve_bytes, cudaStream_t stream) {
-    if (weights_loaded) return;
+    if (weights_loaded) {
+      if (scratch_reserve_bytes <= reserved_scratch_bytes) return;
+      const std::size_t usable_total = vram::usable_bytes(device, vram_bytes(), vram_budget_bytes, 0u);
+      const std::size_t need_total = checked::add(weight_heap.mapped_bytes(), scratch_reserve_bytes);
+      if (need_total <= usable_total) {
+        reserved_scratch_bytes = scratch_reserve_bytes;
+        return;
+      }
+      gpu::sync_setup(stream);
+      evict();
+    }
     const std::size_t final_norm_bytes =
         plan.has_final_norm ? round_up(plan.final_norm.count * sizeof(float), 256u) : 0u;
     const std::size_t resident_need = checked::add(plan.total_layer_bytes, final_norm_bytes);
-    const std::size_t usable = vram::usable_bytes(device, vram_bytes(), vram_budget_bytes, scratch_reserve_bytes);
 
     weight_heap.release();
     layer_devs.clear();
@@ -254,31 +268,41 @@ struct Encoder::Impl {
     final_norm_dev = nullptr;
     stage_host[0].reset();
     stage_host[1].reset();
+    ring_slots = 0;
 
     try {
+      const std::size_t usable = vram::usable_bytes(device, vram_bytes(), vram_budget_bytes,
+                                                    checked::add(scratch_reserve_bytes, final_norm_bytes));
+      std::vector<std::size_t> layer_bytes;
+      layer_bytes.reserve(plan.layers.size());
+      for (const detail::LayerPlan& lp : plan.layers) layer_bytes.push_back(lp.total_bytes);
+
+      const vram::RingPlan ring_plan =
+          vram::pick_ring_plan(usable, layer_bytes, plan.max_layer_bytes, vram::k_default_pcie_gbps, 4.0);
       const std::size_t stage_bytes = std::max(plan.max_layer_bytes, final_norm_bytes);
-      std::byte* stage_ptr0 = ensure_host_buf(stage_host[0], stage_bytes, "qwen35_stage_pin_pageable");
-
-      stream_mode = detail::pick_stream_mode(detail::StreamBudgetInput{
-          .total_layer_bytes = plan.total_layer_bytes,
-          .max_layer_bytes = plan.max_layer_bytes,
-          .final_norm_bytes = final_norm_bytes,
-          .usable_vram_bytes = usable,
-          .loaded_layers = loaded_layers,
-          .can_double_pin_host = stage_host[0] && stage_host[0]->is_pinned(),
-      });
-
-      if (stream_mode == detail::StreamMode::async_double_buffer) {
-        try {
-          stage_host[1] = try_pin(plan.max_layer_bytes, os::host_pin_headroom_bytes(), "qwen35_stage_pin_pageable");
-        } catch (const std::exception&) {
-          stage_host[1].reset();
-        }
-        if (!stage_host[1] || !stage_host[1]->is_pinned()) {
-          stage_host[1].reset();
-          stream_mode = detail::StreamMode::sync_single_slot;
+      int slots = ring_plan.ring_slots;
+      if (slots >= 2) {
+        const os::HostBudget host_budget = cuda::probe_host_budget(device);
+        const std::size_t double_pin_need = vram::sat_add(stage_bytes, plan.max_layer_bytes);
+        if (loaded_layers <= 1 || !host_budget.allow_pin || host_budget.pin_free_bytes < double_pin_need) {
+          slots = 1;
         }
       }
+
+      std::byte* stage_ptr0 =
+          (stage_bytes > 0) ? ensure_host_buf(stage_host[0], stage_bytes, "qwen35_stage_pin_pageable") : nullptr;
+      if (slots >= 2) {
+        if (!stage_host[0] || !stage_host[0]->is_pinned()) {
+          slots = 1;
+        } else {
+          stage_host[1] = try_pin(plan.max_layer_bytes, os::host_pin_headroom_bytes(), "qwen35_stage_pin_pageable");
+          if (!stage_host[1] || !stage_host[1]->is_pinned()) {
+            stage_host[1].reset();
+            slots = 1;
+          }
+        }
+      }
+      ring_slots = slots;
 
       auto stage_final_norm = [&] {
         if (!plan.has_final_norm) return;
@@ -290,41 +314,36 @@ struct Encoder::Impl {
         final_norm_dev = reinterpret_cast<const float*>(fn_dev);
       };
 
-      switch (stream_mode) {
-        case detail::StreamMode::resident:
-          weight_heap.reserve(resident_need);
-          stage_final_norm();
-          layer_devs.resize(static_cast<std::size_t>(loaded_layers));
-          for (int l = 0; l < loaded_layers; ++l) {
-            const detail::LayerPlan& lp = plan.layers[static_cast<std::size_t>(l)];
-            auto* dst_dev = static_cast<std::byte*>(weight_heap.alloc(lp.total_bytes, 256u));
-            detail::stage_layer_host(meta, lp, stage_ptr0);
-            CUDA_CHECK(cudaMemcpyAsync(dst_dev, stage_ptr0, lp.total_bytes, cudaMemcpyHostToDevice, stream));
-            gpu::sync_setup(stream);
-            layer_devs[static_cast<std::size_t>(l)] = detail::bind_layer_device(lp, dst_dev);
-          }
-          stage_host[0].reset();
-          stage_host[1].reset();
-          break;
-        case detail::StreamMode::async_double_buffer: {
-          const std::size_t double_need =
-              checked::add(checked::add(plan.max_layer_bytes, plan.max_layer_bytes), final_norm_bytes);
-          weight_heap.reserve(double_need);
-          stage_final_norm();
-          stream_layer_devs[0] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
-          stream_layer_devs[1] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
-          break;
+      if (ring_slots == 0) {
+        weight_heap.reserve(resident_need);
+        stage_final_norm();
+        layer_devs.resize(static_cast<std::size_t>(loaded_layers));
+        for (int l = 0; l < loaded_layers; ++l) {
+          const detail::LayerPlan& lp = plan.layers[static_cast<std::size_t>(l)];
+          auto* dst_dev = static_cast<std::byte*>(weight_heap.alloc(lp.total_bytes, 256u));
+          detail::stage_layer_host(meta, lp, stage_ptr0);
+          CUDA_CHECK(cudaMemcpyAsync(dst_dev, stage_ptr0, lp.total_bytes, cudaMemcpyHostToDevice, stream));
+          gpu::sync_setup(stream);
+          layer_devs[static_cast<std::size_t>(l)] = detail::bind_layer_device(lp, dst_dev);
         }
-        case detail::StreamMode::sync_single_slot: {
-          stage_host[1].reset();
-          const std::size_t single_need = checked::add(plan.max_layer_bytes, final_norm_bytes);
-          weight_heap.reserve(single_need);
-          stage_final_norm();
-          stream_layer_devs[0] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
-          break;
-        }
+        stage_host[0].reset();
+        stage_host[1].reset();
+      } else if (ring_slots >= 2) {
+        const std::size_t double_need =
+            checked::add(checked::add(plan.max_layer_bytes, plan.max_layer_bytes), final_norm_bytes);
+        weight_heap.reserve(double_need);
+        stage_final_norm();
+        stream_layer_devs[0] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
+        stream_layer_devs[1] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
+      } else {
+        stage_host[1].reset();
+        const std::size_t single_need = checked::add(plan.max_layer_bytes, final_norm_bytes);
+        weight_heap.reserve(single_need);
+        stage_final_norm();
+        stream_layer_devs[0] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
       }
       weights_loaded = true;
+      reserved_scratch_bytes = scratch_reserve_bytes;
     } catch (...) {
       evict();
       throw;
@@ -332,7 +351,7 @@ struct Encoder::Impl {
   }
 
   detail::LayerDevice prepare_layer_device_sync(int layer, cudaStream_t stream) {
-    if (stream_mode == detail::StreamMode::resident) return layer_devs[static_cast<std::size_t>(layer)];
+    if (ring_slots == 0) return layer_devs[static_cast<std::size_t>(layer)];
     const detail::LayerPlan& lp = plan.layers[static_cast<std::size_t>(layer)];
     gpu::sync_setup(stream);
     std::byte* stage_ptr = stage_host[0] ? stage_host[0]->data() : nullptr;
@@ -567,11 +586,7 @@ struct Encoder::Impl {
     }
   }
 
-  static void ensure_arena(Arena& a, std::size_t bytes) {
-    if (a.capacity() < bytes) a.resize(bytes);
-  }
-
-  void run_vision_image_pass(nn::Ctx& c, const detail::VisionDevice& vd, PinnedUploader* up,
+  void run_vision_image_pass(nn::Ctx& c, const detail::VisionDevice& vd, std::byte* io_stage,
                              const std::uint8_t* rgb0_h, const std::uint8_t* rgb1_h, int dst_h, int dst_w, int grid_h,
                              int grid_w, __nv_bfloat16* out_h) const {
     const VisionConfig& vc = cfg.vision;
@@ -592,13 +607,25 @@ struct Encoder::Impl {
     auto out_dev = c.alloc<__nv_bfloat16>(merged_tokens, vc.out_hidden);
 
     if (!c.is_measuring()) {
-      TELA_CHECK(up != nullptr, "qwen35: null vision uploader");
+      TELA_CHECK(io_stage != nullptr, "qwen35: null vision io stage");
       const std::array<std::int32_t, 2> segs_h = {0, patches};
       const int2 grid_h2 = make_int2(grid_h, grid_w);
-      up->upload(rgb0_ws.data, rgb0_h, rgb_bytes, c.stream);
-      if (dual_frame) up->upload(rgb1_ws.data, rgb1_h, rgb_bytes, c.stream);
-      up->upload(segs_dev.data, segs_h.data(), sizeof(segs_h), c.stream);
-      up->upload(grids_dev.data, &grid_h2, sizeof(grid_h2), c.stream);
+      std::byte* p0 = io_stage;
+      std::memcpy(p0, rgb0_h, rgb_bytes);
+      CUDA_CHECK(cudaMemcpyAsync(rgb0_ws.data, p0, rgb_bytes, cudaMemcpyHostToDevice, c.stream));
+      std::size_t off = checked::round_up(rgb_bytes, 256u);
+      if (dual_frame) {
+        std::byte* p1 = io_stage + off;
+        std::memcpy(p1, rgb1_h, rgb_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(rgb1_ws.data, p1, rgb_bytes, cudaMemcpyHostToDevice, c.stream));
+        off = checked::add(off, checked::round_up(rgb_bytes, 256u));
+      }
+      std::byte* p_segs = io_stage + off;
+      std::memcpy(p_segs, segs_h.data(), sizeof(segs_h));
+      CUDA_CHECK(cudaMemcpyAsync(segs_dev.data, p_segs, sizeof(segs_h), cudaMemcpyHostToDevice, c.stream));
+      std::byte* p_grid = io_stage + off + 64u;
+      std::memcpy(p_grid, &grid_h2, sizeof(grid_h2));
+      CUDA_CHECK(cudaMemcpyAsync(grids_dev.data, p_grid, sizeof(grid_h2), cudaMemcpyHostToDevice, c.stream));
       text_encoder::vision_ops::build_rope(segs_dev.data, grids_dev.data, 1, patches, vc.head_dim, vc.spatial_merge,
                                            rope_dev.data, c.stream);
     }
@@ -758,30 +785,71 @@ struct Encoder::Impl {
       prepped.push_back(std::move(pi));
     }
 
+    const auto* fake_vbase = reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000});
+    const detail::VisionDevice fake_vd = detail::bind_vision_device(plan.vision, fake_vbase);
+    std::size_t max_v_scratch = 0;
+    for (const PreparedImg& pi : prepped) {
+      nn::Ctx mc = nn::Ctx::measure();
+      const auto* fake_rgb0 = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x1000});
+      const auto* fake_rgb1 = pi.rgb1.empty() ? nullptr : reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x2000});
+      run_vision_image_pass(mc, fake_vd, nullptr, fake_rgb0, fake_rgb1, pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w,
+                            nullptr);
+      max_v_scratch = std::max(max_v_scratch, mc.total_bytes(256u));
+    }
+
+    const std::size_t vision_vram_need = checked::add(plan.vision.total_bytes, max_v_scratch);
+    const std::size_t owned_vram = vram_bytes();
+    if (owned_vram > 0 &&
+        checked::add(owned_vram, vision_vram_need) > vram::usable_bytes(device, owned_vram, vram_budget_bytes, 0)) {
+      evict();
+    }
+    const std::size_t usable_vram = vram::usable_bytes(device, 0, vram_budget_bytes, 0);
+    if (vision_vram_need > usable_vram) {
+      constexpr double k_mib = double(std::size_t(1) << 20);
+      throw std::runtime_error(std::format(
+          "qwen35: vision encoder requires {:.1f} MiB VRAM, but only {:.1f} MiB is usable",
+          double(vision_vram_need) / k_mib, double(usable_vram) / k_mib));
+    }
+
+    const os::HostBudget host_budget = cuda::probe_host_budget(device);
+    if (host_budget.total_bytes > 0 &&
+        os::plan_host_tier(plan.vision.total_bytes, 0, host_budget) == os::HostTier::disk) {
+      gpu::require_host_memory(plan.vision.total_bytes, "qwen35 vision staging");
+    }
+    const bool pin_vision_stage = host_budget.allow_pin && host_budget.pin_free_bytes >= plan.vision.total_bytes;
+
     Heap v_heap;
     Arena v_scratch;
     gpu::StreamSyncGuard v_sync(stream);
     v_heap.reserve(plan.vision.total_bytes);
     auto* v_dev = static_cast<std::byte*>(v_heap.alloc(plan.vision.total_bytes, 256u));
     {
-      auto v_stage = try_pin(plan.vision.total_bytes, os::host_pin_headroom_bytes(), "qwen35_vision_pin_pageable");
+      std::unique_ptr<Pinned> v_stage;
+      if (pin_vision_stage) {
+        v_stage = try_pin(plan.vision.total_bytes, os::host_pin_headroom_bytes(), "qwen35_vision_pin_pageable");
+      } else {
+        perf::state().note("qwen35_vision_pin_pageable",
+                           "host pin budget below vision tower size; using pageable staging");
+        v_stage = Pinned::unpinned(plan.vision.total_bytes);
+      }
       TELA_CHECK(v_stage && v_stage->data() != nullptr, "qwen35: failed to allocate vision host stage");
       detail::stage_vision_host(meta, plan.vision, v_stage->data());
       CUDA_CHECK(cudaMemcpyAsync(v_dev, v_stage->data(), plan.vision.total_bytes, cudaMemcpyHostToDevice, stream));
       gpu::sync_setup(stream);
     }
     const detail::VisionDevice vd = detail::bind_vision_device(plan.vision, v_dev);
-    std::size_t max_v_scratch = 0;
-    for (const PreparedImg& pi : prepped) {
-      nn::Ctx mc = nn::Ctx::measure();
-      const auto* fake_rgb0 = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x1000});
-      const auto* fake_rgb1 = pi.rgb1.empty() ? nullptr : reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x2000});
-      run_vision_image_pass(mc, vd, nullptr, fake_rgb0, fake_rgb1, pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w, nullptr);
-      max_v_scratch = std::max(max_v_scratch, mc.total_bytes(256u));
-    }
-    ensure_arena(v_scratch, max_v_scratch);
+    v_scratch.ensure(max_v_scratch);
 
-    PinnedUploader v_up("qwen35_vision_stage");
+    std::size_t max_io_stage = 256u;
+    for (const PreparedImg& pi : prepped) {
+      const std::size_t rgb_bytes =
+          checked::mul(checked::mul(std::size_t(pi.dst_h), std::size_t(pi.dst_w)), std::size_t(3));
+      const std::size_t frame_span = checked::round_up(rgb_bytes, 256u);
+      const std::size_t frames_bytes = pi.rgb1.empty() ? frame_span : checked::mul(std::size_t(2), frame_span);
+      max_io_stage = std::max(max_io_stage, checked::add(frames_bytes, 256u));
+    }
+    std::byte* io_stage_ptr = ensure_host_buf(vision_io_stage, max_io_stage, "qwen35_vision_io_pageable");
+
     std::vector<VisionEmbedChunk> results;
     results.reserve(prepped.size());
     for (const PreparedImg& pi : prepped) {
@@ -789,11 +857,10 @@ struct Encoder::Impl {
       chunk.token_offset = pi.token_offset;
       chunk.data.resize(checked::mul(std::size_t(pi.merged_tokens), std::size_t(vc.out_hidden)));
       nn::Ctx vc_ctx = nn::Ctx::over(v_scratch.at(0), v_scratch.capacity(), stream);
-      run_vision_image_pass(vc_ctx, vd, &v_up, pi.rgb.data(), pi.rgb1.empty() ? nullptr : pi.rgb1.data(), pi.dst_h,
-                            pi.dst_w, pi.grid_h, pi.grid_w, chunk.data.data());
+      run_vision_image_pass(vc_ctx, vd, io_stage_ptr, pi.rgb.data(), pi.rgb1.empty() ? nullptr : pi.rgb1.data(),
+                            pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w, chunk.data.data());
       results.push_back(std::move(chunk));
     }
-    gpu::sync_download(stream);
     v_sync.dismiss();
     v_scratch.release();
     v_heap.release();
@@ -821,10 +888,6 @@ struct Encoder::Impl {
       run_mlp_block(mc, lw, x_norm, h);
     }
     return mc.total_bytes(256u);
-  }
-
-  void ensure_scratch(std::size_t bytes) {
-    if (scratch.capacity() < bytes) scratch.resize(bytes);
   }
 };
 
@@ -854,17 +917,44 @@ const Config& Encoder::config() const noexcept {
 }
 int Encoder::loaded_layers() const noexcept { return impl_ ? impl_->loaded_layers : 0; }
 int Encoder::default_feature_layer() const noexcept { return impl_ ? impl_->cfg.default_feature_layer() : 0; }
-bool Encoder::is_streamed() const noexcept {
-  return impl_ && impl_->stream_mode != detail::StreamMode::resident;
-}
-bool Encoder::is_double_buffered() const noexcept {
-  return impl_ && impl_->stream_mode == detail::StreamMode::async_double_buffer;
-}
+bool Encoder::is_streamed() const noexcept { return impl_ && impl_->ring_slots > 0; }
+bool Encoder::is_double_buffered() const noexcept { return impl_ && impl_->ring_slots >= 2; }
 bool Encoder::has_vision() const noexcept { return impl_ && impl_->plan.vision.present; }
 const seppia::text::Tokenizer* Encoder::tokenizer() const noexcept {
   return (impl_ && impl_->tokenizer) ? &(*impl_->tokenizer) : nullptr;
 }
 std::size_t Encoder::vram_bytes() const noexcept { return impl_ ? impl_->vram_bytes() : 0u; }
+
+namespace {
+
+std::size_t plan_pin_bytes(const detail::ModelPlan& p) noexcept {
+  const std::size_t final_norm_b = p.has_final_norm ? round_up(p.final_norm.count * sizeof(float), 256u) : 0u;
+  const std::size_t stage0 = std::max(p.max_layer_bytes, final_norm_b);
+  const std::size_t layer_pin = vram::sat_add(stage0, p.max_layer_bytes);
+  const std::size_t vision_pin = p.vision.present ? p.vision.total_bytes : 0u;
+  return std::max(PinnedUploader::staging_pin_bytes(), std::max(layer_pin, vision_pin));
+}
+
+}  // namespace
+
+std::size_t Encoder::pin_bytes() const noexcept {
+  if (!impl_) return 0u;
+  auto pinned_of = [](const std::unique_ptr<Pinned>& p) noexcept -> std::size_t {
+    return (p && p->is_pinned()) ? p->size() : 0u;
+  };
+  const std::size_t live_pin = vram::sat_add(
+      vram::sat_add(pinned_of(impl_->stage_host[0]), pinned_of(impl_->stage_host[1])),
+      vram::sat_add(pinned_of(impl_->embed_host), pinned_of(impl_->vision_io_stage)));
+  return std::max(plan_pin_bytes(impl_->plan), live_pin);
+}
+
+std::size_t Encoder::estimate_pin_bytes(const fs::path& checkpoint, const fs::path& config_json) {
+  if (checkpoint.empty()) return PinnedUploader::staging_pin_bytes();
+  const checkpoint::Meta meta = checkpoint::probe(checkpoint);
+  const Config cfg = Config::probe(meta, config_json);
+  const detail::ModelPlan plan = detail::build_model_plan(meta, cfg, cfg.num_layers);
+  return plan_pin_bytes(plan);
+}
 
 void Encoder::set_vram_budget(std::size_t bytes) {
   if (!impl_) return;
@@ -933,7 +1023,7 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
   const std::size_t scratch_bytes =
       impl_->measure_scratch(tokens, max_layer, static_cast<int>(taps.size()), has_3d_pos);
   impl_->ensure_weights_loaded(scratch_bytes, stream);
-  impl_->ensure_scratch(scratch_bytes);
+  impl_->scratch.ensure(scratch_bytes);
 
   nn::Ctx c = nn::Ctx::over(impl_->scratch.at(0), impl_->scratch.capacity(), stream);
   auto h = c.alloc<__nv_bfloat16>(tokens, hidden);

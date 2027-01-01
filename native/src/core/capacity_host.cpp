@@ -180,6 +180,27 @@ admission::Reading observe_device_reading(const DeviceObservationInput& in) noex
   };
 }
 
+std::size_t usable_device_vram_bytes(const DeviceUsableInput& in) noexcept {
+  const std::size_t raw = vram::sat_add(in.device_account.free_bytes, in.owned_bytes);
+  const std::size_t total_bytes =
+      in.total_bytes > 0 ? in.total_bytes : in.device_account.cap_bytes.value_or(raw);
+  const std::size_t floor_bytes = vram::startup_floor_bytes(in.is_wddm, raw, total_bytes);
+  const std::size_t eff_floor = std::max(in.device_account.floor_bytes, floor_bytes);
+  std::size_t eff_cap = in.cap_bytes;
+  if (in.process_account.cap_bytes) {
+    eff_cap = eff_cap ? std::min(eff_cap, *in.process_account.cap_bytes) : *in.process_account.cap_bytes;
+  }
+  if (in.device_account.cap_bytes) {
+    eff_cap = eff_cap ? std::min(eff_cap, *in.device_account.cap_bytes) : *in.device_account.cap_bytes;
+  }
+  std::size_t other_owned = vram::sat_sub(
+      std::max({in.process_account.owned_bytes, in.process_account.observed_used_bytes,
+                in.device_account.owned_bytes}),
+      in.owned_bytes);
+  if (eff_cap > 0) other_owned = std::max(other_owned, std::min(eff_floor, eff_cap));
+  return vram::usable_with_floor(raw, eff_floor, eff_cap, in.fixed_bytes, other_owned);
+}
+
 void register_device_discover(DeviceDiscoverFn fn) noexcept {
   device_discover_hook().store(fn, std::memory_order_release);
 }
@@ -195,7 +216,7 @@ Ledger& memory_ledger() {
 
 std::optional<Reading> observe_host_memory(const Limit& limit) { return observe_host(limit, os::host_capacity()); }
 
-std::size_t refresh_host_memory() {
+os::HostCapacity refresh_host_capacity() {
   auto& h = ledger_holder();
   const auto scopes = std::span(k_host_scopes).first(k_host_scopes.size() - !h.ledger.inspect(k_cgroup).has_value());
   std::optional<os::HostCapacity> host;
@@ -206,7 +227,78 @@ std::size_t refresh_host_memory() {
       },
       false, scopes);
   sync_ram_budget_locked(h);
-  return host ? host->pin_headroom_bytes : os::host_capacity().pin_headroom_bytes;
+  return host ? *host : os::host_capacity();
+}
+
+std::size_t refresh_host_memory() { return refresh_host_capacity().pin_headroom_bytes; }
+
+os::HostBudget build_live_host_budget(const os::HostCapacity& cap, const admission::Ledger* ledger,
+                                      std::size_t already_pinned_bytes, std::size_t process_rss_bytes,
+                                      bool allow_pin, std::optional<std::size_t> dxgi_non_local_budget_bytes,
+                                      bool is_windows) noexcept {
+  os::HostMemInfo live_mem = cap.memory;
+  live_mem.available_bytes = vram::sat_sub(live_mem.available_bytes, live_mem.reclaimable_ws_bytes);
+  live_mem.reclaimable_ws_bytes = 0;
+
+  std::size_t avail = live_mem.effective_available_bytes();
+  if (cap.cgroup_available_bytes) avail = std::min(avail, *cap.cgroup_available_bytes);
+
+  std::size_t ram_used = process_rss_bytes;
+  std::size_t pin_owned = already_pinned_bytes;
+  if (ledger != nullptr) {
+    for (const Resource scope : std::array{k_ram, k_commit, k_cgroup}) {
+      const auto lim = ledger->inspect(scope);
+      if (!lim || !lim->is_resolved) continue;
+      const Account& a = lim->account;
+      const std::size_t scope_free =
+          vram::sat_sub(vram::sat_add(a.free_bytes, a.returned_bytes), vram::sat_add(a.charged_bytes, a.pending_bytes));
+      avail = std::min(avail, scope_free);
+      if (scope == k_ram || scope == k_commit) {
+        const std::size_t tracked =
+            vram::sat_add(std::max(a.owned_bytes, a.observed_used_bytes), a.pending_owned_bytes);
+        ram_used = std::max(ram_used, tracked);
+      }
+    }
+    if (const auto pin_lim = ledger->inspect(k_pin); pin_lim && pin_lim->is_resolved) {
+      const Account& a = pin_lim->account;
+      pin_owned = std::max(pin_owned, vram::sat_add(a.owned_bytes, a.pending_owned_bytes));
+    }
+  }
+  if (cap.budget_cap_bytes > 0) {
+    avail = std::min(avail, vram::sat_sub(cap.budget_cap_bytes, ram_used));
+  }
+
+  std::size_t pin_free = vram::sat_sub(cap.pin_limit_bytes, pin_owned);
+  if (live_mem.total_bytes > 0) {
+    pin_free = std::min(pin_free, vram::sat_sub(live_mem.total_bytes, pin_owned));
+    if (is_windows) {
+      const std::size_t pin_total =
+          cap.budget_cap_bytes > 0 ? std::min(live_mem.total_bytes, cap.budget_cap_bytes) : live_mem.total_bytes;
+      const std::size_t commit_guard = pin_total >= os::k_win_commit_guard_min_total_bytes
+                                           ? os::k_win_commit_guard_bytes
+                                           : os::host_reserve_bytes(pin_total);
+      pin_free = std::min(pin_free, vram::sat_sub(live_mem.commit_available_bytes, commit_guard));
+    }
+    if (dxgi_non_local_budget_bytes.has_value()) {
+      pin_free = std::min(pin_free, *dxgi_non_local_budget_bytes);
+    }
+  }
+  if (ledger != nullptr) {
+    if (const auto pin_lim = ledger->inspect(k_pin); pin_lim && pin_lim->is_resolved) {
+      const Account& a = pin_lim->account;
+      const std::size_t ledger_pin_free =
+          vram::sat_sub(vram::sat_add(a.free_bytes, a.returned_bytes), vram::sat_add(a.charged_bytes, a.pending_bytes));
+      pin_free = std::min(pin_free, ledger_pin_free);
+    }
+  }
+
+  return os::HostBudget{
+      .total_bytes = live_mem.total_bytes,
+      .avail_bytes = avail,
+      .pin_free_bytes = pin_free,
+      .allow_pin = allow_pin && (cap.pin_limit_bytes > 0),
+      .budget_cap_bytes = cap.budget_cap_bytes,
+  };
 }
 
 Ledger::Grant reserve_host_ram(std::size_t bytes) {

@@ -307,6 +307,7 @@ struct Model {
   plan::Resources plan;
   Weights weights;
   std::size_t vram_budget = 0;
+  std::size_t planned_extra_vram = 0;
   bool is_oneshot = false;
   int resident_blocks = block_count;
   int branch_resident_blocks = block_count;
@@ -401,7 +402,7 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
                          std::size_t guidance_bytes = 0);
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
-             cudaStream_t stream = nullptr);
+             cudaStream_t stream = nullptr, std::size_t reserve_bytes = 0);
 
 struct Modulation {
   std::vector<float> timesteps;

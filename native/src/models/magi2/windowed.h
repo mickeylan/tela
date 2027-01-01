@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/function_ref.h"
+#include "core/pinned_uploader.h"
 #include "models/common/guidance.h"
 #include "models/common/sampler.h"
 #include "models/common/window.h"
@@ -76,6 +77,8 @@ struct WindowedSamplingRequest {
   std::span<const float> mask_aud;
   std::span<const std::uint8_t> pinned_lat_frames;
   std::span<const WindowInputs> windows;
+  int planned_moe_chunk = 0;
+  int planned_ring_slots = 0;
   const std::atomic<bool>* cancel_flag = nullptr;
 };
 
@@ -87,7 +90,7 @@ struct WindowedSamplingResult {
 };
 
 WindowedSamplingResult run_windowed_sampling(
-    const WindowedSamplingRequest& req, Arena& step_arena, Arena& sampler_arena,
+    const WindowedSamplingRequest& req, Arena& step_arena, Arena& sampler_arena, PinnedUploader& stage,
     FunctionRef<void(int step, int steps, double step_ms)> on_step, cudaStream_t stream);
 
 }  // namespace tela::models::magi2

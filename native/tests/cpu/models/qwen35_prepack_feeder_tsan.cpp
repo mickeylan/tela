@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -17,79 +16,6 @@ namespace {
 
 using check::require;
 using namespace tela::qwen35::detail;
-
-constexpr std::size_t MiB = std::size_t(1) << 20;
-constexpr std::size_t GiB = std::size_t(1) << 30;
-
-void test_pick_stream_mode() {
-  const StreamBudgetInput base{
-      .total_layer_bytes = 18 * GiB,
-      .max_layer_bytes = 300 * MiB,
-      .final_norm_bytes = 1 * MiB,
-      .usable_vram_bytes = 20 * GiB,
-      .loaded_layers = 64,
-      .can_double_pin_host = true,
-  };
-  require(pick_stream_mode(base) == StreamMode::resident, "all layers fit -> resident");
-
-  StreamBudgetInput db = base;
-  db.usable_vram_bytes = 8 * GiB;
-  require(pick_stream_mode(db) == StreamMode::async_double_buffer,
-          "fits 2 slots + double pin -> async_double_buffer");
-
-  StreamBudgetInput exact_db = base;
-  exact_db.usable_vram_bytes = 601 * MiB;
-  require(pick_stream_mode(exact_db) == StreamMode::async_double_buffer,
-          "exact 2*max_layer + final_norm fits -> async_double_buffer");
-
-  StreamBudgetInput tight_vram = base;
-  tight_vram.usable_vram_bytes = 600 * MiB;
-  require(pick_stream_mode(tight_vram) == StreamMode::sync_single_slot,
-          "1 MiB below 2-slot need -> sync_single_slot");
-
-  StreamBudgetInput no_pin = db;
-  no_pin.can_double_pin_host = false;
-  require(pick_stream_mode(no_pin) == StreamMode::sync_single_slot,
-          "single host pin -> sync_single_slot");
-
-  StreamBudgetInput one_layer = db;
-  one_layer.loaded_layers = 1;
-  require(pick_stream_mode(one_layer) == StreamMode::sync_single_slot,
-          "single layer -> sync_single_slot");
-
-  StreamBudgetInput zero_layers = db;
-  zero_layers.loaded_layers = 0;
-  require(pick_stream_mode(zero_layers) == StreamMode::sync_single_slot,
-          "zero layers when resident does not fit -> sync_single_slot");
-
-  StreamBudgetInput zero_vram = db;
-  zero_vram.usable_vram_bytes = 0;
-  require(pick_stream_mode(zero_vram) == StreamMode::sync_single_slot,
-          "usable_vram_bytes == 0 -> sync_single_slot");
-
-  constexpr std::size_t k_max_sz = std::numeric_limits<std::size_t>::max();
-  const StreamBudgetInput overflow_resident{
-      .total_layer_bytes = k_max_sz,
-      .max_layer_bytes = 300 * MiB,
-      .final_norm_bytes = 4096,
-      .usable_vram_bytes = k_max_sz - 1,
-      .loaded_layers = 64,
-      .can_double_pin_host = false,
-  };
-  require(pick_stream_mode(overflow_resident) == StreamMode::sync_single_slot,
-          "resident sat_add overflow must not wrap into resident");
-
-  const StreamBudgetInput overflow_double{
-      .total_layer_bytes = k_max_sz,
-      .max_layer_bytes = (k_max_sz / 2) + 1024,
-      .final_norm_bytes = 4096,
-      .usable_vram_bytes = k_max_sz - 1,
-      .loaded_layers = 64,
-      .can_double_pin_host = true,
-  };
-  require(pick_stream_mode(overflow_double) == StreamMode::sync_single_slot,
-          "double_need sat_add overflow must not wrap into async_double_buffer");
-}
 
 void test_prepack_feeder_bounds_and_release_guards() {
   std::array<std::vector<std::byte>, 2> bufs = {
@@ -344,7 +270,6 @@ void test_prepack_feeder_concurrent_mt() {
 
 int main() {
   return check::run("qwen35_prepack_feeder_tsan", [] {
-    test_pick_stream_mode();
     test_prepack_feeder_bounds_and_release_guards();
     test_prepack_feeder_overlap_and_data_integrity();
     test_prepack_feeder_cancel_and_exception_unwind();

@@ -1,19 +1,24 @@
 #include "models/magi2/dit.h"
 #include "models/magi2/hessian_capture.h"
 
+#include "core/blas.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
+#include "core/scope_guard.h"
 #include "gpu/seppia.h"
 #include "kernels/attn/phases.h"
+#include "kernels/attn/spark/reblock.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/ext.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
+#include "models/common/graph.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
@@ -26,6 +31,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -40,7 +46,6 @@ namespace smoe = seppia::kernels::moe;
 namespace sw = seppia::weights;
 
 constexpr std::size_t k_align = 256u;
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr float k_rms_eps = 1e-6f;
 static_assert(sizeof(smoe::TileArgs) == k_moe_tile_args_bytes, "TileArgs size mismatch");
 
@@ -87,6 +92,40 @@ attn::Device to_attn_device(const gpu::Facts& f) noexcept { return gpu::device(f
 int spark_sparse_rows(int valid, std::array<int, 3> sizes, int main_video_rows = 0) noexcept {
   const int v = (main_video_rows > 0) ? std::min(main_video_rows, sizes[0]) : sizes[0];
   return (v >= 2 * attn::tile && v <= valid) ? v : valid;
+}
+
+std::array<int, 3> resolve_spark_grid(std::array<int, 3> video_grid, int sparse_rows) noexcept {
+  if (video_grid[0] > 0 && video_grid[1] > 0 && video_grid[2] > 0 &&
+      std::int64_t(video_grid[0]) * video_grid[1] <= std::numeric_limits<std::int32_t>::max() &&
+      std::int64_t(video_grid[0]) * video_grid[1] * video_grid[2] == sparse_rows) {
+    return video_grid;
+  }
+  return {1, 1, sparse_rows};
+}
+
+struct SparkPermLayout {
+  std::size_t q_bytes = 0;
+  std::size_t k_bytes = 0;
+  std::size_t k_off = 0;
+  std::size_t s_off = 0;
+  std::size_t s_bytes = 0;
+  std::size_t total_bytes = 0;
+  bool has_samples = false;
+};
+
+SparkPermLayout spark_perm_layout(int q_heads, int kv_heads, int rows) {
+  SparkPermLayout out{};
+  if (rows <= 0) return out;
+  const std::size_t q_elems = checked::mul(static_cast<std::size_t>(q_heads), static_cast<std::size_t>(rows));
+  const std::size_t k_elems = checked::mul(static_cast<std::size_t>(kv_heads), static_cast<std::size_t>(rows));
+  out.q_bytes = checked::mul(q_elems, sizeof(std::int32_t));
+  out.k_bytes = checked::mul(k_elems, sizeof(std::int32_t));
+  out.k_off = checked::round_up(out.q_bytes, k_align);
+  out.s_off = checked::add(out.k_off, checked::round_up(out.k_bytes, k_align));
+  out.has_samples = (rows >= attn::k_spark_min_sparse_rows);
+  out.s_bytes = out.has_samples ? checked::mul(static_cast<std::size_t>(rows / attn::tile), sizeof(std::int32_t)) : 0u;
+  out.total_bytes = out.has_samples ? checked::add(out.s_off, checked::round_up(out.s_bytes, k_align)) : out.s_off;
+  return out;
 }
 
 std::optional<attn::Path> resolve_spark_path(const attn::Device& dev, attn::Path preferred, int valid, int q_heads,
@@ -173,7 +212,8 @@ void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* pr
                          std::array<int, 3> sizes, int s, int hidden, int mhc_dim, __nv_bfloat16* h_post,
                          __nv_bfloat16* h_res, __nv_bfloat16* inp, int token_chunk, cudaStream_t stream) {
   const auto scope = c.scope();
-  const int chunk = std::min(s, token_chunk);
+  constexpr int k_mhc_max_chunk = 65536;
+  const int chunk = std::min(s, std::max(token_chunk, k_mhc_max_chunk));
   auto h_logits = c.alloc<float>(chunk, 24);
   if (c.is_measuring()) return;
 
@@ -195,57 +235,6 @@ void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* pr
       run_strip(proj_w + std::size_t(m) * 24u * mhc_dim, ro, nm);
     });
   }
-}
-
-constexpr std::size_t sat_round_up(std::size_t bytes, std::size_t align) noexcept {
-  const std::size_t rem = bytes % align;
-  return rem == 0u ? bytes : vram::sat_add(bytes, align - rem);
-}
-
-std::size_t ring_arena_bytes_sat(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) noexcept {
-  const std::size_t s = slots > 0 ? static_cast<std::size_t>(slots) : 0u;
-  const std::size_t slot_total = (s > 0u && slot_bytes > std::numeric_limits<std::size_t>::max() / s)
-                                     ? std::numeric_limits<std::size_t>::max()
-                                     : (slot_bytes * s);
-  return vram::sat_add(sat_round_up(slot_total, k_align), sat_round_up(post_scratch_bytes, k_align));
-}
-
-std::size_t ring_arena_bytes(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) {
-  const std::size_t slot_total = checked::mul(slot_bytes, static_cast<std::size_t>(slots));
-  return checked::add(checked::round_up(slot_total, k_align), checked::round_up(post_scratch_bytes, k_align));
-}
-
-int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratch_growth,
-                       std::size_t ring_cap) noexcept {
-  const Pieces& sp = weights.stream_pieces();
-  if (sp.copies.empty() || sp.slot_bytes == 0u) return 0;
-  const int min_slots = weights.min_ring_slots();
-  if (min_slots <= 0) return 0;
-  const int max_slots = std::min(min_slots * 2, static_cast<int>(sp.copies.size()));
-  if (max_slots <= min_slots) return min_slots;
-
-  const auto vinfo = cuda::try_device_vram_info(device);
-  if (!vinfo.has_value()) return min_slots;
-  std::size_t free_bytes = vinfo->free_bytes;
-  if (const auto dev_acct = cuda::memory_ledger().inspect({admission::ResourceKind::device, device});
-      dev_acct.has_value() && dev_acct->account.cap_bytes.has_value()) {
-    const std::size_t ledger_used = std::max(dev_acct->account.owned_bytes, dev_acct->account.observed_used_bytes);
-    const std::size_t ledger_avail = vram::sat_sub(*dev_acct->account.cap_bytes, ledger_used);
-    free_bytes = std::min(free_bytes, ledger_avail);
-  }
-  const std::size_t post_b = sat_round_up(weights.post_upload_scratch_bytes(), k_align);
-  const std::size_t avail = vram::sat_add(free_bytes, ring_cap);
-  const std::size_t reserve = vram::sat_add(vram::sat_add(scratch_growth, vram::headroom_bytes(device)), post_b);
-  std::size_t usable_for_ring = vram::sat_sub(avail, reserve);
-  if (const auto& explicit_budget = weights.options().vram_budget_bytes;
-      explicit_budget.has_value() && *explicit_budget > 0u) {
-    const std::size_t budget_rem =
-        vram::sat_sub(vram::sat_sub(*explicit_budget, weights.summary().vram_bytes), post_b);
-    usable_for_ring = std::min(usable_for_ring, budget_rem);
-  }
-  const std::size_t by_vram = usable_for_ring / sp.slot_bytes;
-  return static_cast<int>(
-      std::clamp<std::size_t>(by_vram, static_cast<std::size_t>(min_slots), static_cast<std::size_t>(max_slots)));
 }
 
 linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& w, int total_rows, int token_chunk,
@@ -413,12 +402,14 @@ Dit& Dit::operator=(Dit&& other) noexcept {
   spark_perm_arena_ = std::move(other.spark_perm_arena_);
   active_perm_arena_ = std::move(other.active_perm_arena_);
   spark_perm_rows_ = std::exchange(other.spark_perm_rows_, 0);
+  spark_perm_grid_ = std::exchange(other.spark_perm_grid_, std::array<int, 3>{});
+  spark_key_perm_off_ = std::exchange(other.spark_key_perm_off_, 0u);
+  spark_samples_off_ = std::exchange(other.spark_samples_off_, 0u);
   active_perm_rows_ = std::exchange(other.active_perm_rows_, 0);
   ring_slots_ = std::exchange(other.ring_slots_, 0);
   moe_token_chunk_ = std::exchange(other.moe_token_chunk_, k_min_moe_token_chunk);
   layer_loras_ = std::move(other.layer_loras_);
   lora_generation_ = other.lora_generation_;
-  graph_ = std::exchange(other.graph_, nullptr);
   graph_exec_ = std::exchange(other.graph_exec_, nullptr);
   graph_key_ = std::move(other.graph_key_);
   graph_captures_ = other.graph_captures_;
@@ -429,12 +420,10 @@ Dit& Dit::operator=(Dit&& other) noexcept {
 
 void Dit::clear_graph() noexcept {
   if (graph_exec_) {
+    const gpu::NothrowDeviceGuard dg(device_);
     (void)cudaGraphExecDestroy(graph_exec_);
     graph_exec_ = nullptr;
-  }
-  if (graph_) {
-    (void)cudaGraphDestroy(graph_);
-    graph_ = nullptr;
+    model::detail::trim_graph_mem_pool();
   }
   graph_key_.reset();
 }
@@ -451,25 +440,39 @@ void Dit::ensure_sigma_slot() {
   }
 }
 
-void Dit::ensure_spark_perm(int sparse_rows, cudaStream_t stream) {
+void Dit::ensure_spark_perm(int sparse_rows, std::array<int, 3> video_grid, cudaStream_t stream) {
   if (sparse_rows <= 0) return;
-  if (spark_perm_rows_ == sparse_rows && spark_perm_arena_.capacity() > 0) return;
+  const std::array<int, 3> eff_grid = resolve_spark_grid(video_grid, sparse_rows);
+  if (spark_perm_rows_ == sparse_rows && spark_perm_grid_ == eff_grid && spark_perm_arena_.capacity() > 0) return;
   clear_graph();
-  const int heads = weights_.config().q_heads;
-  const std::size_t elems = checked::mul(static_cast<std::size_t>(heads), static_cast<std::size_t>(sparse_rows));
-  const std::size_t bytes = checked::mul(elems, sizeof(std::int32_t));
+  const int q_heads = weights_.config().q_heads;
+  const SparkPermLayout layout = spark_perm_layout(q_heads, weights_.config().kv_heads, sparse_rows);
   const gpu::DeviceGuard dg(device_);
-  if (spark_perm_arena_.capacity() < bytes) {
-    spark_perm_arena_.resize(checked::round_up(bytes, k_align));
+  if (spark_perm_arena_.capacity() < layout.total_bytes) {
+    spark_perm_arena_.resize(layout.total_bytes);
   }
-  std::vector<std::int32_t> host_perm(elems);
-  for (int h = 0; h < heads; ++h) {
-    std::int32_t* dst = host_perm.data() + static_cast<std::size_t>(h) * static_cast<std::size_t>(sparse_rows);
-    for (int t = 0; t < sparse_rows; ++t) dst[t] = t;
+  if (layout.has_samples) {
+    const std::vector<std::int32_t> samples = attn::hilbert_samples(eff_grid);
+    TELA_CHECK(samples.size() * sizeof(std::int32_t) == layout.s_bytes, "magi2 dit: spark sample count mismatch");
+    CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(layout.s_off), samples.data(), layout.s_bytes,
+                               cudaMemcpyHostToDevice, stream));
+  } else {
+    const std::size_t q_elems = layout.q_bytes / sizeof(std::int32_t);
+    std::vector<std::int32_t> host_perm(q_elems);
+    for (int h = 0; h < q_heads; ++h) {
+      std::int32_t* dst = host_perm.data() + static_cast<std::size_t>(h) * static_cast<std::size_t>(sparse_rows);
+      for (int t = 0; t < sparse_rows; ++t) dst[t] = t;
+    }
+    CUDA_CHECK(
+        cudaMemcpyAsync(spark_perm_arena_.at(0), host_perm.data(), layout.q_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(layout.k_off), host_perm.data(), layout.k_bytes,
+                               cudaMemcpyHostToDevice, stream));
   }
-  CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(0), host_perm.data(), bytes, cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
   spark_perm_rows_ = sparse_rows;
+  spark_perm_grid_ = eff_grid;
+  spark_key_perm_off_ = layout.k_off;
+  spark_samples_off_ = layout.has_samples ? layout.s_off : 0u;
 }
 
 void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
@@ -488,8 +491,55 @@ void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
   active_perm_rows_ = active_rows;
 }
 
+namespace {
+
+template <class Fn>
+void visit_lora_slots(const Config& cfg, Fn&& fn) {
+  for (int l = 0; l < cfg.num_layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    if (cfg.attn_modalities(l) == 1) {
+      fn(l, p + "attention.linear_qkv", [](auto& ll) -> auto& { return ll.qkv[0]; });
+      fn(l, p + "attention.linear_proj", [](auto& ll) -> auto& { return ll.proj[0]; });
+    } else {
+      for (int m = 0; m < 3; ++m) {
+        const std::string ms = ".m" + std::to_string(m);
+        fn(l, p + "attention.linear_qkv" + ms, [m](auto& ll) -> auto& { return ll.qkv[static_cast<std::size_t>(m)]; });
+        fn(l, p + "attention.linear_proj" + ms, [m](auto& ll) -> auto& { return ll.proj[static_cast<std::size_t>(m)]; });
+      }
+    }
+    if (!cfg.is_moe_layer(l)) {
+      for (int m = 0; m < 3; ++m) {
+        const std::string ms = ".m" + std::to_string(m);
+        fn(l, p + "mlp.gate_up_proj" + ms, [m](auto& ll) -> auto& { return ll.mm_gu[static_cast<std::size_t>(m)]; });
+        fn(l, p + "mlp.down_proj" + ms, [m](auto& ll) -> auto& { return ll.mm_dn[static_cast<std::size_t>(m)]; });
+      }
+    } else {
+      fn(l, p + "mlp.split_linear", [](auto& ll) -> auto& { return ll.split; });
+      fn(l, p + "mlp.merge_linear", [](auto& ll) -> auto& { return ll.merge; });
+      fn(l, p + "mlp.shared_gate_up_proj", [](auto& ll) -> auto& { return ll.shared_gu; });
+      fn(l, p + "mlp.shared_down_proj", [](auto& ll) -> auto& { return ll.shared_dn; });
+      for (int m = 0; m < 3; ++m) {
+        const std::string ms = ".m" + std::to_string(m);
+        fn(l, p + "mlp.modality_gate_up_proj" + ms, [m](auto& ll) -> auto& { return ll.mod_gu[static_cast<std::size_t>(m)]; });
+        fn(l, p + "mlp.modality_down_proj" + ms, [m](auto& ll) -> auto& { return ll.mod_dn[static_cast<std::size_t>(m)]; });
+      }
+    }
+  }
+}
+
+std::size_t lora_stack_bytes(const Config& cfg, const lora::Stack& stack) {
+  std::size_t bytes = 0;
+  visit_lora_slots(cfg, [&](int, const std::string& key, auto&&) {
+    const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
+    if (need > 0u) bytes = checked::add(checked::round_up(bytes, k_align), need);
+  });
+  return checked::round_up(bytes, k_align);
+}
+
+}  // namespace
+
 void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
-                         const gpu::Profile& profile) {
+                         const gpu::Profile& profile, std::span<const lora::File> loras) {
   release_all();
   device_ = opts.device;
   profile_ = profile;
@@ -502,59 +552,58 @@ void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const Wei
     weights_ = DitWeights::prepare_layout(checkpoint_path, opts);
     layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
     has_layout_ = true;
+    set_planned_loras(loras);
   } catch (...) {
     release_all();
     throw;
   }
 }
 
-void Dit::realize_layout(const WorkloadShape& workload, cudaStream_t stream, std::span<const lora::File> loras) {
-  TELA_CHECK(has_layout_ && !loaded_, "magi2 dit: realize_layout requires an unrealized prepared layout");
-  try {
-    loaded_ = true;
-    if (!loras.empty()) set_loras(loras, stream);
-
-    std::size_t measured_scratch = scratch_bytes_for_chunk(
-        workload.total_rows, workload.valid_rows, workload.sizes, workload.spark_enabled, k_min_moe_token_chunk,
-        workload.reuse_tail_rows, workload.qkv_chunk);
-    if (workload.uncond_total_rows > 0) {
-      measured_scratch = std::max(
-          measured_scratch,
-          scratch_bytes_for_chunk(workload.uncond_total_rows, workload.uncond_total_rows, workload.uncond_sizes,
-                                  workload.spark_enabled, k_min_moe_token_chunk, 0, workload.qkv_chunk));
-    }
-    const std::size_t min_ring = weights_.estimate_min_ring_bytes(measured_scratch);
-    const std::size_t work_reserve = checked::add(measured_scratch, min_ring);
-    weights_.realize(work_reserve, stream);
-    ensure_sigma_slot();
-  } catch (...) {
-    release_all();
-    throw;
+void Dit::set_planned_loras(std::span<const lora::File> files) {
+  if (!has_layout_ || files.empty()) {
+    planned_lora_bytes_ = 0u;
+    return;
   }
+  const Config& cfg = weights_.config();
+  std::vector<lora::File> branch_files(files.begin(), files.end());
+  for (lora::File& f : branch_files) f.apply = lora::Apply::branch;
+  const lora::Stack stack = lora::open(branch_files, lora_linears(cfg), lora_key_ops());
+  planned_lora_bytes_ = lora_stack_bytes(cfg, stack);
+}
+
+void Dit::realize_plan(const VramPlan& vp, const WeightBudgetConfig& budget, cudaStream_t stream,
+                       std::span<const lora::File> loras) {
+  TELA_CHECK(has_layout_, "magi2 dit: realize_plan requires a prepared layout");
+  ScopeGuard rollback([&] { park_unpinned(stream); });
+  loaded_ = true;
+  if (!loras.empty()) set_loras(loras, stream);
+  weights_.realize(vp.weight_vram_target, budget, stream);
+  ensure_sigma_slot();
+  moe_token_chunk_ = vp.moe_token_chunk;
+  ring_slots_ = vp.ring_slots;
+  rollback.dismiss();
 }
 
 void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                const gpu::Profile& profile, cudaStream_t stream, const WorkloadShape* workload,
                std::span<const lora::File> loras) {
+  prepare_layout(checkpoint_path, opts, profile, loras);
   if (workload != nullptr) {
-    prepare_layout(checkpoint_path, opts, profile);
-    realize_layout(*workload, stream, loras);
+    const VramPlan vp = make_vram_plan(*workload, 0u, 0u, opts.budget);
+    realize_plan(vp, opts.budget, stream, loras);
     return;
   }
-  release_all();
-  device_ = opts.device;
-  profile_ = profile;
-  seppia_facts_ = gpu::to_seppia_facts(profile.facts);
-  moe_cfg_ = gpu::to_moe_config(profile.facts);
-  attn_dev_ = to_attn_device(profile.facts);
-  attn_path_ = profile.precision.dense;
-  spark_path_ = profile.precision.sparse;
-  weights_ = DitWeights::load(checkpoint_path, opts, stream);
-  layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
-  ensure_sigma_slot();
-  has_layout_ = true;
-  loaded_ = true;
-  if (!loras.empty()) set_loras(loras, stream);
+  try {
+    loaded_ = true;
+    if (!loras.empty()) set_loras(loras, stream);
+    const std::size_t target =
+        opts.budget.allow_resident_weights ? vram::usable_bytes(device_, 0, opts.budget.vram_cap_bytes, 0) : 0u;
+    weights_.realize(target, opts.budget, stream);
+    ensure_sigma_slot();
+  } catch (...) {
+    release_all();
+    throw;
+  }
 }
 
 void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
@@ -564,6 +613,7 @@ void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
   if (files.empty()) {
     const gpu::DeviceGuard dg(device_);
     lora_arena_.release();
+    planned_lora_bytes_ = 0u;
     layer_loras_.assign(static_cast<std::size_t>(cfg.num_layers), LayerLoras{});
     ++lora_generation_;
     return;
@@ -575,59 +625,23 @@ void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
   const lora::Stack stack = lora::open(branch_files, linears, lora_key_ops());
 
   std::vector<LayerLoras> new_loras(static_cast<std::size_t>(cfg.num_layers));
-  auto for_each_lora_slot = [&](auto&& fn) {
-    for (int l = 0; l < cfg.num_layers; ++l) {
-      const std::string p = "layers." + std::to_string(l) + ".";
-      LayerLoras& ll = new_loras[static_cast<std::size_t>(l)];
-      if (cfg.attn_modalities(l) == 1) {
-        fn(p + "attention.linear_qkv", ll.qkv[0]);
-        fn(p + "attention.linear_proj", ll.proj[0]);
-      } else {
-        for (int m = 0; m < 3; ++m) {
-          const std::string ms = ".m" + std::to_string(m);
-          fn(p + "attention.linear_qkv" + ms, ll.qkv[static_cast<std::size_t>(m)]);
-          fn(p + "attention.linear_proj" + ms, ll.proj[static_cast<std::size_t>(m)]);
-        }
-      }
-      if (!cfg.is_moe_layer(l)) {
-        for (int m = 0; m < 3; ++m) {
-          const std::string ms = ".m" + std::to_string(m);
-          fn(p + "mlp.gate_up_proj" + ms, ll.mm_gu[static_cast<std::size_t>(m)]);
-          fn(p + "mlp.down_proj" + ms, ll.mm_dn[static_cast<std::size_t>(m)]);
-        }
-      } else {
-        fn(p + "mlp.split_linear", ll.split);
-        fn(p + "mlp.merge_linear", ll.merge);
-        fn(p + "mlp.shared_gate_up_proj", ll.shared_gu);
-        fn(p + "mlp.shared_down_proj", ll.shared_dn);
-        for (int m = 0; m < 3; ++m) {
-          const std::string ms = ".m" + std::to_string(m);
-          fn(p + "mlp.modality_gate_up_proj" + ms, ll.mod_gu[static_cast<std::size_t>(m)]);
-          fn(p + "mlp.modality_down_proj" + ms, ll.mod_dn[static_cast<std::size_t>(m)]);
-        }
-      }
-    }
-  };
-
-  std::size_t bytes = 0;
-  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>&) {
-    const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
-    if (need > 0) bytes = checked::add(checked::round_up(bytes, k_align), need);
-  });
+  const std::size_t bytes = lora_stack_bytes(cfg, stack);
 
   const gpu::DeviceGuard dg(device_);
   Arena new_arena = prepare_lora_arena(bytes);
   std::size_t off = 0;
-  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>& dst) {
+  visit_lora_slots(cfg, [&](int l, const std::string& key, auto&& pick) {
     const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
-    if (need == 0) return;
+    if (need == 0u) return;
     off = checked::round_up(off, k_align);
-    dst = lora::read_factors(stack, lora::Apply::branch, key, new_arena.at(off), stream);
+    pick(new_loras[static_cast<std::size_t>(l)]) =
+        lora::read_factors(stack, lora::Apply::branch, key, new_arena.at(off), stream);
     off = checked::add(off, need);
   });
   gpu::sync_setup(stream);
 
   lora_arena_ = std::move(new_arena);
+  planned_lora_bytes_ = lora_arena_.capacity();
   layer_loras_ = std::move(new_loras);
   ++lora_generation_;
 }
@@ -639,37 +653,47 @@ void Dit::set_cuda_graph(plan::CudaGraph mode) noexcept {
   }
 }
 
-bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream) {
-  TELA_CHECK(loaded_, "magi2 dit: rebudget called before load");
+bool Dit::rebudget(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream) {
+  TELA_CHECK(has_layout_, "magi2 dit: rebudget called before load");
   const gpu::DeviceGuard dg(device_);
   if (stream) gpu::drain_teardown(stream);
   clear_graph();
   clear_ring();
+  if (weights_.uploader() != nullptr) weights_.uploader()->clear_ra_slots();
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
   ring_arena_.release();
-  const bool changed = weights_.rebudget(new_vram_budget_bytes, stream);
+  ScopeGuard rollback([&] { park_unpinned(stream); });
+  const bool changed = weights_.rebudget(weight_vram_target, budget, stream);
+  loaded_ = true;
   ensure_sigma_slot();
+  rollback.dismiss();
   return changed;
 }
 
-bool Dit::shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream) {
-  TELA_CHECK(loaded_, "magi2 dit: shrink_vram_for_workspace called before load");
-  const gpu::DeviceGuard dg(device_);
+void Dit::release_phase_scratch(cudaStream_t stream) noexcept {
+  const gpu::NothrowDeviceGuard dg(device_);
   if (stream) gpu::drain_teardown(stream);
   clear_graph();
   clear_ring();
+  if (weights_.uploader() != nullptr) weights_.uploader()->clear_ra_slots();
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
+  scratch_arena_.release();
   ring_arena_.release();
-  const bool changed = weights_.shrink_vram_for_workspace(target_weight_vram_bytes, stream);
-  ensure_sigma_slot();
-  return changed;
+  spark_perm_arena_.release();
+  active_perm_arena_.release();
+  spark_perm_rows_ = 0;
+  spark_perm_grid_ = {};
+  spark_key_perm_off_ = 0u;
+  spark_samples_off_ = 0u;
+  active_perm_rows_ = 0;
 }
 
 void Dit::release_arenas() noexcept {
   clear_graph();
   clear_ring();
+  if (weights_.uploader() != nullptr) weights_.uploader()->clear_ra_slots();
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
   scratch_arena_.release();
@@ -679,15 +703,19 @@ void Dit::release_arenas() noexcept {
   spark_perm_arena_.release();
   active_perm_arena_.release();
   spark_perm_rows_ = 0;
+  spark_perm_grid_ = {};
+  spark_key_perm_off_ = 0u;
+  spark_samples_off_ = 0u;
   active_perm_rows_ = 0;
 }
 
-void Dit::free_vram(cudaStream_t stream) {
-  const gpu::DeviceGuard dg(device_);
+void Dit::park_unpinned(cudaStream_t stream) noexcept {
+  const gpu::NothrowDeviceGuard dg(device_);
   if (stream) gpu::drain_teardown(stream);
   release_arenas();
-  layer_loras_.assign(loaded_ ? static_cast<std::size_t>(weights_.config().num_layers) : 0u, LayerLoras{});
+  layer_loras_.assign(has_layout_ ? static_cast<std::size_t>(weights_.config().num_layers) : 0u, LayerLoras{});
   weights_.release_vram();
+  loaded_ = false;
 }
 
 void Dit::release_vram(cudaStream_t stream) noexcept {
@@ -696,6 +724,7 @@ void Dit::release_vram(cudaStream_t stream) noexcept {
   release_arenas();
   weights_.release_all();
   layer_loras_.clear();
+  planned_lora_bytes_ = 0u;
   has_layout_ = false;
   loaded_ = false;
 }
@@ -705,6 +734,83 @@ void Dit::release_all() noexcept { release_vram(nullptr); }
 std::size_t Dit::vram_bytes() const noexcept {
   return weights_.vram_mapped_bytes() + scratch_arena_.capacity() + ring_arena_.capacity() + lora_arena_.capacity() +
          sigma_arena_.capacity() + spark_perm_arena_.capacity() + active_perm_arena_.capacity();
+}
+
+std::size_t Dit::fixed_vram_bytes() const noexcept {
+  return std::max<std::size_t>(sigma_arena_.capacity(), k_align) +
+         std::max<std::size_t>(lora_arena_.capacity(), planned_lora_bytes_);
+}
+
+std::size_t Dit::phase_scratch_bytes() const noexcept {
+  return scratch_arena_.capacity() + ring_arena_.capacity() + spark_perm_arena_.capacity() +
+         active_perm_arena_.capacity();
+}
+
+std::size_t Dit::moe_bytes_per_token() const noexcept {
+  if (!loaded_ && !has_layout_) return 0u;
+  const Config& cfg = weights_.config();
+  bool has_moe = false;
+  for (int l = 0; l < cfg.num_layers; ++l) {
+    if (cfg.is_moe_layer(l)) {
+      has_moe = true;
+      break;
+    }
+  }
+  if (!has_moe) return 0u;
+  const QuantSummary& qs = weights_.quant_summary();
+  const bool w2_asym =
+      (qs.moe_w2_format == WeightFormat::asym_w4a8_int8 || qs.moe_w2_format == WeightFormat::w3a8_int8);
+  const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
+  return moe_scratch_bytes_per_token(cfg, has_non_asym_convrot);
+}
+
+std::size_t Dit::base_scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                                    int reuse_tail_rows, int qkv_chunk) const {
+  const std::size_t s_min = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, k_min_moe_token_chunk,
+                                                    reuse_tail_rows, qkv_chunk);
+  const std::size_t moe_min =
+      moe_bytes_per_token() * static_cast<std::size_t>(std::min(std::max(0, total_rows), k_min_moe_token_chunk));
+  return vram::sat_sub(s_min, moe_min);
+}
+
+std::size_t Dit::planned_perm_bytes(int total_rows, bool spark_enabled, bool reuse_active) const {
+  if ((!loaded_ && !has_layout_) || total_rows <= 0) return 0u;
+  std::size_t total = 0u;
+  if (spark_enabled) {
+    total = checked::add(
+        total, spark_perm_layout(weights_.config().q_heads, weights_.config().kv_heads, total_rows).total_bytes);
+  }
+  if (reuse_active) {
+    const std::size_t active_b = checked::mul(static_cast<std::size_t>(total_rows), sizeof(std::int32_t));
+    total = checked::add(total, checked::round_up(active_b, k_align));
+  }
+  return total;
+}
+
+VramPlan Dit::make_vram_plan(const WorkloadShape& wl, std::size_t extra_fixed_bytes, std::size_t owned_vram_bytes,
+                             const WeightBudgetConfig& budget) const {
+  TELA_CHECK(loaded_ || has_layout_, "magi2 dit: make_vram_plan called before prepare_layout");
+  const int max_rows = std::max(wl.total_rows, wl.uncond_total_rows);
+  std::size_t base_s =
+      base_scratch_bytes(wl.total_rows, wl.valid_rows, wl.sizes, wl.spark_enabled, wl.reuse_tail_rows, wl.qkv_chunk);
+  if (wl.uncond_total_rows > 0) {
+    base_s = std::max(base_s, base_scratch_bytes(wl.uncond_total_rows, wl.uncond_total_rows, wl.uncond_sizes,
+                                                 wl.spark_enabled, 0, wl.qkv_chunk));
+  }
+  const std::size_t perm_b = planned_perm_bytes(max_rows, wl.spark_enabled, wl.reuse_tail_rows > 0);
+  VramPlanInput pin{};
+  pin.total_usable_bytes = vram::usable_bytes(device_, owned_vram_bytes, budget.vram_cap_bytes, 0);
+  pin.piece_bytes = weights_.piece_bytes_table();
+  pin.piece_align_bytes = k_align;
+  pin.min_ring_slots = weights_.min_ring_slots();
+  pin.ring_slot_bytes = weights_.max_piece_bytes();
+  pin.upload_scratch_bytes = weights_.upload_scratch_bytes();
+  pin.fixed_work_bytes = checked::add(checked::add(fixed_vram_bytes(), perm_b), extra_fixed_bytes);
+  pin.base_dit_scratch_bytes = base_s;
+  pin.total_rows = max_rows;
+  pin.moe_bytes_per_token = moe_bytes_per_token();
+  pin.allow_resident_weights = budget.allow_resident_weights;
+  return plan_vram(pin);
 }
 
 GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept {
@@ -729,9 +835,11 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
       k.sinks_ptr = reinterpret_cast<std::uintptr_t>(weights_.bind_layer_attn(0, base).sinks);
     }
   }
+  const int sparse = in.spark_enabled ? spark_sparse_rows(in.valid_rows, in.sizes, in.main_video_rows) : 0;
   k.spark_enabled = in.spark_enabled;
   k.spark_topk = in.spark_enabled ? in.spark_topk : 0.0f;
   k.spark_perm_ptr = in.spark_enabled ? reinterpret_cast<std::uintptr_t>(spark_perm_arena_.at(0)) : 0u;
+  k.spark_video_grid = (in.spark_enabled && sparse > 0) ? resolve_spark_grid(in.video_grid, sparse) : std::array<int, 3>{};
   k.qkv_chunk = in.qkv_chunk;
   k.active_rows = in.valid_rows;
   k.reuse_mode = attn::Reuse::none;
@@ -796,116 +904,87 @@ std::size_t Dit::ring_bytes() const noexcept {
   if (!loaded_) return 0u;
   const Pieces& sp = weights_.stream_pieces();
   if (sp.copies.empty() || sp.slot_bytes == 0u) return 0u;
-  const int slots =
-      (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
-  return ring_arena_bytes_sat(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
-}
-
-std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                                        int reuse_tail_rows, int qkv_chunk) const {
-  if (!loaded_ && has_layout_) {
-    const std::size_t measured_scratch = scratch_bytes_for_chunk(
-        total_rows, valid_rows, sizes, spark_enabled, k_min_moe_token_chunk, reuse_tail_rows, qkv_chunk);
-    return checked::add(measured_scratch, weights_.estimate_min_ring_bytes(measured_scratch));
-  }
-  const int chosen_chunk =
-      compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
-  const std::size_t need_s =
-      scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, chosen_chunk, reuse_tail_rows, qkv_chunk);
-  const std::size_t ds = vram::sat_sub(need_s, scratch_arena_.capacity());
-  const Pieces& sp = weights_.stream_pieces();
-  if (sp.copies.empty() || sp.slot_bytes == 0u) return ds;
-  const int slots =
-      (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, ds, ring_arena_.capacity());
-  const std::size_t need_r = ring_arena_bytes(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
-  const std::size_t dr = vram::sat_sub(need_r, ring_arena_.capacity());
-  return checked::add(ds, dr);
-}
-
-int Dit::compute_moe_token_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                                 int reuse_tail_rows, int qkv_chunk) const noexcept {
-  if (!loaded_ || total_rows <= k_min_moe_token_chunk) return k_min_moe_token_chunk;
-  const Config& cfg = weights_.config();
-  bool has_moe = false;
-  for (int l = 0; l < cfg.num_layers; ++l) {
-    if (cfg.is_moe_layer(l)) {
-      has_moe = true;
-      break;
-    }
-  }
-  if (!has_moe) return k_min_moe_token_chunk;
-
-  const QuantSummary& qs = weights_.quant_summary();
-  const bool w2_asym =
-      (qs.moe_w2_format == WeightFormat::asym_w4a8_int8 || qs.moe_w2_format == WeightFormat::w3a8_int8);
-  const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
+  const int slots = (ring_slots_ > 0) ? ring_slots_ : weights_.min_ring_slots();
   try {
-    const std::size_t explicit_cap = weights_.options().vram_budget_bytes.value_or(0u);
-    const std::size_t ring_growth = vram::sat_sub(ring_bytes(), ring_arena_.capacity());
-    const std::size_t usable =
-        vram::usable_bytes(device_, scratch_arena_.capacity(), explicit_cap, ring_growth);
-    const std::size_t base_scratch = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled,
-                                                             k_min_moe_token_chunk, reuse_tail_rows, qkv_chunk);
-    const std::size_t base_moe =
-        moe_scratch_bytes_per_token(cfg, has_non_asym_convrot) *
-        static_cast<std::size_t>(std::min(total_rows, k_min_moe_token_chunk));
-    const std::size_t fixed_scratch = vram::sat_sub(base_scratch, base_moe);
-    const std::size_t moe_budget = vram::sat_sub(usable, fixed_scratch);
-    return pick_moe_token_chunk(total_rows, cfg, moe_budget, has_non_asym_convrot);
+    return ring_arena_bytes(slots, sp.slot_bytes, weights_.post_upload_scratch_bytes(), k_align);
   } catch (...) {
-    try {
-      perf::state().note("magi2_moe_chunk_fallback", "vram_probe_failed");
-    } catch (...) {
-    }
-    return k_min_moe_token_chunk;
+    return std::numeric_limits<std::size_t>::max();
   }
 }
 
 void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                            int reuse_tail_rows, int qkv_chunk) {
+                            int reuse_tail_rows, int qkv_chunk, int planned_moe_chunk, int planned_ring_slots) {
   TELA_CHECK(loaded_, "magi2 dit: prepare_workspace called before load");
   const gpu::DeviceGuard dg(device_);
   ensure_sigma_slot();
-  const int chosen_chunk =
-      compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
-  if (chosen_chunk != moe_token_chunk_) {
-    clear_graph();
-    moe_token_chunk_ = chosen_chunk;
+
+  const Pieces& sp = weights_.stream_pieces();
+  const bool streamed = (!sp.copies.empty() && sp.slot_bytes > 0u);
+  const std::size_t post_b = weights_.post_upload_scratch_bytes();
+  const int min_slots = streamed ? weights_.min_ring_slots() : 0;
+
+  int target_chunk = planned_moe_chunk;
+  int target_slots = streamed ? planned_ring_slots : 0;
+
+  if (target_chunk <= 0) {
+    const std::size_t cur_need = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, moe_token_chunk_,
+                                                         reuse_tail_rows, qkv_chunk);
+    const bool scratch_ok = (scratch_arena_.capacity() >= cur_need);
+    const bool ring_ok =
+        !streamed || (ring_slots_ >= min_slots &&
+                      ring_arena_.capacity() >= ring_arena_bytes(ring_slots_, sp.slot_bytes, post_b, k_align));
+    if (scratch_ok && ring_ok) return;
+
+    const std::size_t owned_ws = scratch_arena_.capacity() + ring_arena_.capacity();
+    std::vector<std::size_t> streamed_bytes;
+    if (streamed) {
+      streamed_bytes.reserve(sp.copies.size());
+      for (int p = 0; p < weights_.piece_count(); ++p) {
+        if (weights_.stream_index(p) >= 0) streamed_bytes.push_back(weights_.piece_bytes(p));
+      }
+    }
+    const std::size_t pending_perm = vram::sat_sub(
+        planned_perm_bytes(total_rows, spark_enabled, reuse_tail_rows > 0),
+        spark_perm_arena_.capacity() + active_perm_arena_.capacity());
+    VramPlanInput pin{};
+    pin.total_usable_bytes = vram::usable_bytes(device_, owned_ws, weights_.options().budget.vram_cap_bytes, 0);
+    pin.piece_bytes = streamed_bytes;
+    pin.piece_align_bytes = k_align;
+    pin.min_ring_slots = streamed ? min_slots : 0;
+    pin.ring_slot_bytes = streamed ? sp.slot_bytes : 0u;
+    pin.upload_scratch_bytes = streamed ? post_b : 0u;
+    pin.fixed_work_bytes = pending_perm;
+    pin.base_dit_scratch_bytes =
+        base_scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
+    pin.total_rows = total_rows;
+    pin.moe_bytes_per_token = moe_bytes_per_token();
+    pin.allow_resident_weights = false;
+    const VramPlan vp = plan_vram(pin);
+    target_chunk = vp.moe_token_chunk;
+    target_slots = streamed ? std::max(min_slots, vp.ring_slots) : 0;
   }
-  std::size_t need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
+
+  if (target_chunk != moe_token_chunk_) {
+    clear_graph();
+    moe_token_chunk_ = target_chunk;
+  }
+  const std::size_t need = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, moe_token_chunk_,
+                                                   reuse_tail_rows, qkv_chunk);
   if (scratch_arena_.capacity() < need) {
     clear_graph();
-    if (moe_token_chunk_ > k_min_moe_token_chunk && !scratch_arena_.try_resize(need)) {
-      perf::state().note("magi2_moe_chunk_fallback", "scratch_resize_oom");
-      moe_token_chunk_ = k_min_moe_token_chunk;
-      need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
-    }
-    if (scratch_arena_.capacity() < need) {
-      scratch_arena_.resize(need);
-    }
+    scratch_arena_.resize(need);
   }
-  const Pieces& sp = weights_.stream_pieces();
-  if (sp.copies.empty() || sp.slot_bytes == 0u) {
+  if (!streamed) {
     clear_ring();
     ring_slots_ = 0;
     return;
   }
-  const std::size_t post_b = weights_.post_upload_scratch_bytes();
-  const int min_slots = weights_.min_ring_slots();
-  if (ring_slots_ >= min_slots && ring_arena_.capacity() >= ring_arena_bytes(sp.slot_bytes, ring_slots_, post_b)) {
-    return;
-  }
-  int slots = compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
-  const std::size_t ring_need = ring_arena_bytes(sp.slot_bytes, slots, post_b);
+  const int slots =
+      std::clamp(target_slots > 0 ? target_slots : min_slots, min_slots, static_cast<int>(sp.copies.size()));
+  const std::size_t ring_need = ring_arena_bytes(slots, sp.slot_bytes, post_b, k_align);
   if (ring_arena_.capacity() < ring_need) {
     clear_ring();
-    while (slots > min_slots && !ring_arena_.try_resize(ring_arena_bytes(sp.slot_bytes, slots, post_b))) {
-      --slots;
-    }
-    const std::size_t final_need = ring_arena_bytes(sp.slot_bytes, slots, post_b);
-    if (ring_arena_.capacity() < final_need) {
-      ring_arena_.resize(final_need);
-    }
+    ring_arena_.resize(ring_need);
   }
   ring_slots_ = slots;
 }
@@ -939,7 +1018,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
   const int reuse_b_step1 = plan::scaled_blocks(plan::k_adaptive_step1_ratio, cfg.num_layers);
   const int reuse_b_step2 = plan::scaled_blocks(plan::k_adaptive_step2_ratio, cfg.num_layers);
 
-  auto blas_ws = c.alloc_ws(k_blas_ws_bytes);
+  auto blas_ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   auto rope = c.alloc<float>(s, rope_cols);
   auto hidden_a = c.alloc<__nv_bfloat16>(s, mhc_dim);
 
@@ -1183,19 +1262,11 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               const __nv_bfloat16* xc = x_buf.data ? (x_buf.data + std::size_t(r) * hidden) : nullptr;
               run_linear_chunked(c, seppia_facts_, wm, &lf, xc, cnt, qkv_rows, qkv_c.data, sigma_dev, stream,
                                  token_chunk);
-              auto q_mod_c = c.alloc<__nv_bfloat16>(cnt, q_dim);
-              auto k_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
-              auto v_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
               if (!measuring) {
-                tela::magi2::ops::split_qkv_bf16(qkv_c.data, q_mod_c.data, k_mod_c.data, v_mod_c.data, cnt, q_dim,
-                                                 kv_dim, stream);
-                tela::magi2::ops::rms_norm_rope96_scatter_bf16(q_mod_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, eff_perm + r, q_seq.data, cnt, s, cfg.q_heads,
-                                                               cfg.head_dim, k_rms_eps, stream);
-                tela::magi2::ops::rms_norm_rope96_scatter_bf16(k_mod_c.data, aw.k_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, eff_perm + r, k_seq.data, cnt, s,
-                                                               cfg.kv_heads, cfg.head_dim, k_rms_eps, stream);
-                tela::magi2::ops::scatter_rows_bf16(v_mod_c.data, eff_perm + r, v_seq.data, cnt, s, kv_dim, stream);
+                tela::magi2::ops::qkv_rope96_bf16(
+                    qkv_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim, aw.k_norm + std::size_t(m) * cfg.head_dim,
+                    rope.data, eff_perm + r, q_seq.data, k_seq.data, v_seq.data, cnt, s, cfg.q_heads, cfg.kv_heads,
+                    cfg.head_dim, k_rms_eps, stream);
               }
             }
           };
@@ -1217,11 +1288,18 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               (in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f)
                   ? resolve_spark_path(attn_dev_, spark_path_, valid, cfg.q_heads, cfg.kv_heads, true)
                   : std::nullopt;
+          const int sparse = active_spark.has_value() ? spark_sparse_rows(valid, in.sizes, in.main_video_rows) : 0;
+          const int rb_rows = measuring ? valid : sparse;
+          const bool run_reblock = active_spark.has_value() && sparse >= attn::k_spark_min_sparse_rows;
           const std::size_t aws_b =
-              (valid <= 0) ? 0u
-                           : (active_spark.has_value()
-                                  ? attn::spark_bytes(valid, cfg.q_heads, cfg.kv_heads)
-                                  : attn::workspace_bytes(attn_path_, valid, cfg.q_heads, valid, cfg.kv_heads));
+              (valid <= 0)
+                  ? 0u
+                  : (active_spark.has_value()
+                         ? std::max(attn::spark_bytes(valid, cfg.q_heads, cfg.kv_heads),
+                                    rb_rows >= attn::k_spark_min_sparse_rows
+                                        ? attn::reblock_bytes(rb_rows, cfg.kv_heads)
+                                        : std::size_t{0})
+                         : attn::workspace_bytes(attn_path_, valid, cfg.q_heads, valid, cfg.kv_heads));
           const nn::Workspace aws = c.alloc_ws(aws_b);
           if (!measuring) {
             if (valid > 0) {
@@ -1250,12 +1328,26 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 aplan.rows = layer_rows;
               }
               if (active_spark.has_value()) {
-                const auto* perm_ptr = reinterpret_cast<const std::int32_t*>(spark_perm_arena_.at(0));
+                auto* q_perm_ptr = reinterpret_cast<std::int32_t*>(spark_perm_arena_.at(0));
+                auto* k_perm_ptr = reinterpret_cast<std::int32_t*>(spark_perm_arena_.at(spark_key_perm_off_));
+                if (run_reblock) {
+                  const auto* samples_ptr =
+                      reinterpret_cast<const std::int32_t*>(spark_perm_arena_.at(spark_samples_off_));
+                  const attn::Source rb_src = attn::source(aa, layer_rows.active_rows);
+                  const attn::Domain domain{
+                      .rows = nullptr,
+                      .samples = samples_ptr,
+                      .video_tokens = sparse,
+                      .heads = cfg.kv_heads,
+                      .q_heads = cfg.q_heads,
+                  };
+                  attn::reblock(rb_src, domain, nullptr, aws.data, q_perm_ptr, k_perm_ptr, stream);
+                }
                 aplan.keys = attn::Keys::routed;
-                aplan.sparse_rows = spark_sparse_rows(valid, in.sizes, in.main_video_rows);
+                aplan.sparse_rows = sparse;
                 aplan.topk = in.spark_topk;
-                aplan.query_permutation = perm_ptr;
-                aplan.key_permutation = perm_ptr;
+                aplan.query_permutation = q_perm_ptr;
+                aplan.key_permutation = k_perm_ptr;
               }
               attn::attend(aa, aplan, stream);
             }
@@ -1267,7 +1359,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         }
 
         if (!measuring) {
-          tela::magi2::ops::modality_permute_mul_attn_gate_bf16(attn_seq.data, eff_perm, g_logits.data, q_seq.data,
+          tela::magi2::ops::permute_gate_bf16(attn_seq.data, eff_perm, g_logits.data, q_seq.data,
                                                                 eff_s, s, cfg.q_heads, cfg.head_dim, stream);
           if (cap_active) hessian_capture_->record_proj(l, q_seq.data, eff_s, 0, eff_sizes, stream);
         }
@@ -1508,14 +1600,18 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         }
 
         auto routed_heads = c.alloc<__nv_bfloat16>(eff_s, mid);
+        if (!measuring) {
+          tela::magi2::ops::heads_to_hsd_bf16(split_out.data, routed_heads.data, eff_s, cfg.moe_heads,
+                                                            d_head, stream);
+        }
         auto router_idx_all = c.alloc<std::int32_t>(cfg.moe_heads, eff_s * top_k);
         auto router_wts_all = c.alloc<float>(cfg.moe_heads, eff_s * top_k);
         {
           const auto rt_scope = c.scope();
-          const int rt_chunk = std::min(eff_s, moe_chunk_limit);
-          auto x_head = c.alloc<__nv_bfloat16>(rt_chunk, d_head);
-          auto x_head_f32 = c.alloc<float>(rt_chunk, d_head);
-          auto logits = c.alloc<float>(rt_chunk, n_exp);
+          const int rt_chunk = pick_router_token_chunk(eff_s, std::min(eff_s, moe_chunk_limit), cfg.moe_heads, d_head,
+                                                       n_exp, moe_bytes_per_token(), profile_.facts.l2);
+          auto x_heads_f32 = c.alloc<float>(cfg.moe_heads * rt_chunk, d_head);
+          auto logits = c.alloc<float>(cfg.moe_heads * rt_chunk, n_exp);
           kmoe::Shape kshape{};
           kshape.hidden = d_head;
           kshape.inter = e_inter;
@@ -1524,19 +1620,38 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           kshape.act = kmoe::ActKind::swiglu7;
 
           if (!measuring) {
-            for (int h = 0; h < cfg.moe_heads; ++h) {
-              for (int r0 = 0; r0 < eff_s; r0 += rt_chunk) {
-                const int cnt = std::min(rt_chunk, eff_s - r0);
-                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
-                                                        cfg.moe_heads, d_head, h, stream);
-                norm::bf16_to_f32(x_head.data, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
-                run_f32_gemm(mw.router_weight + std::size_t(h) * n_exp * d_head, x_head_f32.data, logits.data, cnt,
-                             n_exp, d_head, blas_ws.data, blas_ws.bytes, stream);
-                kmoe::topk(logits.data, mw.router_expert_bias + std::size_t(h) * n_exp, cnt,
-                           router_idx_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k,
-                           router_wts_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k, nullptr, stream,
-                           kshape, cfg.moe_route_scale);
-              }
+            for (int r0 = 0; r0 < eff_s; r0 += rt_chunk) {
+              const int cnt = std::min(rt_chunk, eff_s - r0);
+              tela::magi2::ops::bf16_to_f32_heads_chunk(routed_heads.data, x_heads_f32.data, cfg.moe_heads, eff_s, r0,
+                                                        cnt, d_head, stream);
+              linear::DenseGemm g{};
+              g.w = mw.router_weight;
+              g.x = x_heads_f32.data;
+              g.y = logits.data;
+              g.m = cnt;
+              g.n = n_exp;
+              g.k = d_head;
+              g.ab_type = CUDA_R_32F;
+              g.cd_type = CUDA_R_32F;
+              g.compute = CUBLAS_COMPUTE_32F;
+              g.trans_w = true;
+              g.trans_x = false;
+              g.ldw = d_head;
+              g.ldx = d_head;
+              g.ldy = n_exp;
+              g.batches = cfg.moe_heads;
+              g.stride_w = std::int64_t(n_exp) * d_head;
+              g.stride_x = std::int64_t(cnt) * d_head;
+              g.stride_y = std::int64_t(cnt) * n_exp;
+              g.alpha = 1.0f;
+              g.beta = 0.0f;
+              g.workspace = blas_ws.data;
+              g.workspace_bytes = blas_ws.bytes;
+              linear::dense_gemm(g, stream);
+              kmoe::topk_batched(logits.data, mw.router_expert_bias, cfg.moe_heads, cnt, eff_s,
+                                 router_idx_all.data + std::size_t(r0) * top_k,
+                                 router_wts_all.data + std::size_t(r0) * top_k, nullptr, stream, kshape,
+                                 cfg.moe_route_scale);
             }
           }
         }
@@ -1563,7 +1678,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           sshape.experts = n_exp;
           sshape.top_k = top_k;
           sshape.act = seppia::Activation::swiglu7;
-          sshape.swiglu_limit = 7.0f;
 
           const int moe_chunk = std::min(eff_s, moe_chunk_limit);
           const int max_t = smoe::tiles_capacity(moe_chunk, sshape);
@@ -1572,8 +1686,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           auto tiles_d = c.alloc<smoe::TileArgs>(1, max_t);
           auto pair_tok_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
           auto pair_dst_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
-          auto x_head = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
-          auto act_d = c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);
 
           smoe::RouteWork swork{};
           swork.counts = counts_d.data;
@@ -1603,6 +1715,18 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             const auto head_scope = c.scope();
             const bool hoist_w13 = (eff_s > moe_chunk) && mh.expert.w13_is_asym_w4a8;
             const bool hoist_w2 = (eff_s > moe_chunk) && mh.expert.w2_is_asym_w4a8;
+            const bool can_pair_asym = !cap_active && mh.expert.w13_is_asym_w4a8 && mh.expert.w2_is_asym_w4a8 &&
+                                       mh.expert.asym.gate_up != sw::GateUpLayout::nongated;
+            const kmoe::W4A8FusedPath fused_path =
+                can_pair_asym
+                    ? kmoe::pick_w4a8_fused_path(e_inter, profile_.facts.cc, profile_.facts.smem, profile_.facts.l2,
+                                                 hoist_w2, mh.expert.asym.w2_is_sym_int4, mh.expert.asym.w2_bits,
+                                                 mh.expert.asym.group_size)
+                    : kmoe::W4A8FusedPath::none;
+            const bool use_fused_i8 = (fused_path != kmoe::W4A8FusedPath::none);
+            const nn::Workspace act_fused =
+                c.alloc_ws(use_fused_i8 ? kmoe::asym_w4a8_fused_act_bytes(sshape, moe_chunk) : 0u);
+            auto act_d = use_fused_i8 ? nn::Tensor<__nv_bfloat16>{} : c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);
             const nn::Workspace w13_hoist = c.alloc_ws(hoist_w13 ? kmoe::asym_w4a8_up_unpacked_bytes(sshape) : 0u);
             const nn::Workspace w2_hoist = c.alloc_ws(hoist_w2 ? kmoe::asym_w4a8_down_unpacked_bytes(sshape) : 0u);
             const auto* w13_i8 = static_cast<const std::int8_t*>(w13_hoist.data);
@@ -1623,20 +1747,22 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   measuring ? nullptr : (router_idx_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
               const float* h_wts =
                   measuring ? nullptr : (router_wts_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
+              const std::size_t head_tok_off =
+                  (std::size_t(h) * std::size_t(eff_s) + std::size_t(r0)) * std::size_t(d_head);
+              const __nv_bfloat16* x_head_ptr = routed_heads.data ? (routed_heads.data + head_tok_off) : nullptr;
+              __nv_bfloat16* head_out_ptr = split_out.data ? (split_out.data + head_tok_off) : nullptr;
 
               if (!measuring) {
-                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
-                                                        cfg.moe_heads, d_head, h, stream);
                 smoe::route(h_idx, cnt, swork, stream);
               }
 
               {
                 const auto up_scope = c.scope();
-                const __nv_bfloat16* x_up = x_head.data;
+                const __nv_bfloat16* x_up = x_head_ptr;
                 if (need_w13_rot) {
                   auto x_rot = c.alloc<__nv_bfloat16>(cnt, d_head);
                   if (!measuring) {
-                    linear::convrot::apply_256(x_head.data, x_rot.data, cnt, d_head, stream);
+                    linear::convrot::apply_256(x_head_ptr, x_rot.data, cnt, d_head, stream);
                   }
                   x_up = x_rot.data;
                 }
@@ -1645,8 +1771,19 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                               : kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
                 const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
                 if (!measuring) {
-                  if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head.data, cnt, stream);
-                  if (hoist_w13) {
+                  if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head_ptr, cnt, stream);
+                  if (use_fused_i8) {
+                    const std::size_t q_bytes = kmoe::asym_w4a8_up_act_workspace_bytes(sshape, cnt);
+                    const std::int8_t* up_w13 = w13_i8;
+                    if (!hoist_w13) {
+                      auto* tmp_w13 =
+                          reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(up_ws.data) + q_bytes);
+                      kmoe::unpack_up_asym_w4a8(mh.expert.asym, sshape, tmp_w13, stream);
+                      up_w13 = tmp_w13;
+                    }
+                    kmoe::wgemm_up_asym_w4a8_preunpacked_i8(mh.expert.asym, up_w13, x_up, cnt, swork, act_fused.data,
+                                                            act_fused.bytes, up_ws.data, q_bytes, stream);
+                  } else if (hoist_w13) {
                     const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
                         cnt, top_k, n_exp, d_head, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
                     kmoe::wgemm_up_asym_w4a8_preunpacked(mh.expert.asym, w13_i8, x_up, cnt, swork, act_d.data,
@@ -1661,7 +1798,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               {
                 const auto dn_scope = c.scope();
                 auto down_d = c.alloc<__nv_bfloat16>(cnt * top_k, d_head);
-                auto head_out = c.alloc<__nv_bfloat16>(cnt, d_head);
                 const __nv_bfloat16* act_dn = act_d.data;
                 if (need_w2_rot) {
                   auto act_rot = c.alloc<__nv_bfloat16>(cnt * top_k, e_inter);
@@ -1670,31 +1806,62 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   }
                   act_dn = act_rot.data;
                 }
-                const std::size_t dn_ws_b =
-                    hoist_w2 ? kmoe::asym_w4a8_down_act_workspace_bytes(sshape, cnt)
-                             : kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                std::size_t dn_ws_b = 0u;
+                switch (fused_path) {
+                  case kmoe::W4A8FusedPath::direct_w4_down:
+                    dn_ws_b = 0u;
+                    break;
+                  case kmoe::W4A8FusedPath::preunpacked:
+                    dn_ws_b = hoist_w2 ? 0u : kmoe::asym_w4a8_down_unpacked_bytes(sshape);
+                    break;
+                  case kmoe::W4A8FusedPath::none:
+                    dn_ws_b = hoist_w2 ? kmoe::asym_w4a8_down_act_workspace_bytes(sshape, cnt)
+                                       : kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                    break;
+                }
                 const nn::Workspace dn_ws = c.alloc_ws(dn_ws_b);
                 if (!measuring) {
                   if (cap_active) hessian_capture_->record_moe_w2(l, h, act_d.data, cnt * top_k, stream);
-                  if (hoist_w2) {
-                    const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
-                        cnt, top_k, n_exp, e_inter, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
-                    kmoe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, w2_i8, act_dn, cnt, swork, down_d.data,
-                                                          dn_ws.data, dn_ws.bytes, stream, tile_path);
-                  } else {
-                    kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, cnt, swork, down_d.data, dn_ws.data,
-                                               dn_ws.bytes, stream);
+                  switch (fused_path) {
+                    case kmoe::W4A8FusedPath::direct_w4_down:
+                      kmoe::wgemm_down_asym_w4a8_direct_i8(mh.expert.asym, act_fused.data, act_fused.bytes, cnt, swork,
+                                                           down_d.data, stream);
+                      break;
+                    case kmoe::W4A8FusedPath::preunpacked: {
+                      const std::int8_t* dn_w2 = w2_i8;
+                      if (!hoist_w2) {
+                        auto* tmp_w2 = static_cast<std::int8_t*>(dn_ws.data);
+                        kmoe::unpack_down_asym_w4a8(mh.expert.asym, sshape, tmp_w2, stream);
+                        dn_w2 = tmp_w2;
+                      }
+                      kmoe::wgemm_down_asym_w4a8_preunpacked_i8(mh.expert.asym, dn_w2, act_fused.data, act_fused.bytes,
+                                                               cnt, swork, down_d.data, stream);
+                      break;
+                    }
+                    case kmoe::W4A8FusedPath::none:
+                      if (hoist_w2) {
+                        const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
+                            cnt, top_k, n_exp, e_inter, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
+                        kmoe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, w2_i8, act_dn, cnt, swork, down_d.data,
+                                                              dn_ws.data, dn_ws.bytes, stream, tile_path);
+                      } else {
+                        kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, cnt, swork, down_d.data, dn_ws.data,
+                                                   dn_ws.bytes, stream);
+                      }
+                      break;
                   }
                   smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, cnt,
-                                reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
-                  tela::magi2::ops::scatter_moe_head_bf16(head_out.data, routed_heads.data + std::size_t(r0) * mid, cnt,
-                                                          cfg.moe_heads, d_head, h, stream);
+                                reinterpret_cast<std::uint16_t*>(head_out_ptr), stream, sshape);
                 }
               }
             }
             l13.release();
             if (p2 != p13) l2.release();
           }
+        }
+        if (!measuring) {
+          tela::magi2::ops::heads_to_shd_bf16(split_out.data, routed_heads.data, eff_s, cfg.moe_heads,
+                                                            d_head, stream);
         }
 
         {
@@ -1751,9 +1918,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     const AdapterWeights* paw = &aw;
     AdapterWeights streamed_aw{};
     if (!adapter_resident) {
-      const Pieces& sp = weights_.stream_pieces();
-      const nn::Workspace post_buf = c.alloc_ws(sp.slot_bytes);
+      const std::size_t adapter_bytes = weights_.piece_bytes(weights_.adapter_piece());
+      const nn::Workspace post_buf = c.alloc_ws(adapter_bytes);
       if (!measuring) {
+        const Pieces& sp = weights_.stream_pieces();
         const int sidx = weights_.stream_index(weights_.adapter_piece());
         TELA_CHECK(sidx >= 0, "magi2 dit: missing adapter stream index");
         auto* post_dst = static_cast<std::byte*>(post_buf.data);
@@ -1818,7 +1986,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
       in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f &&
       resolve_spark_path(attn_dev_, spark_path_, in.valid_rows, cfg.q_heads, cfg.kv_heads, true).has_value();
   if (use_spark) {
-    ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes, in.main_video_rows), stream);
+    ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes, in.main_video_rows), in.video_grid, stream);
   }
   if (reuse_step_active && ri.has_ref_gap) {
     ensure_active_perm(ri.rbegin, stream);
@@ -1834,6 +2002,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     note_magi2_graph_bypass("reuse_cache");
   }
 
+  bool fell_back_eager = false;
   if (want_graph) {
     const GraphKey key = make_graph_key(in, stream);
     if (graph_exec_ && graph_key_.has_value() && *graph_key_ == key) {
@@ -1843,39 +2012,85 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
       return;
     }
     clear_graph();
-    const std::atomic<bool>* saved_cancel = std::exchange(cancel_flag_, nullptr);
-    model::StepObserver* saved_observer = std::exchange(observer_, nullptr);
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-    try {
-      nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-      execute_forward(ctx, in, nullptr, stream, moe_token_chunk_);
-    } catch (...) {
-      cancel_flag_ = saved_cancel;
-      observer_ = saved_observer;
-      cudaGraph_t tmp = nullptr;
-      (void)cudaStreamEndCapture(stream, &tmp);
-      if (tmp) (void)cudaGraphDestroy(tmp);
-      throw;
+    const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+    if (begin_err != cudaSuccess) {
+      (void)cudaGetLastError();
+      if (cuda_graph_mode_ == plan::CudaGraph::on) CUDA_CHECK(begin_err);
+      perf::state().record_graph_off(perf::k_off_capture_failed);
+      fell_back_eager = true;
+    } else {
+      const std::atomic<bool>* saved_cancel = std::exchange(cancel_flag_, nullptr);
+      model::StepObserver* saved_observer = std::exchange(observer_, nullptr);
+      ScopeGuard restore_hooks([&] {
+        cancel_flag_ = saved_cancel;
+        observer_ = saved_observer;
+      });
+      model::detail::GraphHandle captured;
+      cudaError_t end_err = cudaSuccess;
+      bool capture_aborted = false;
+      {
+        model::detail::CaptureGuard cap_guard(stream);
+        try {
+          nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
+          execute_forward(ctx, in, nullptr, stream, moe_token_chunk_);
+        } catch (const std::exception& e) {
+          cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+          (void)cudaStreamGetCaptureInfo(stream, &cap_status, nullptr);
+          if (cuda_graph_mode_ == plan::CudaGraph::on ||
+              (cap_status != cudaStreamCaptureStatusInvalidated && !model::detail::is_capture_exception(e))) {
+            throw;
+          }
+          cap_guard.disarm();
+          cudaGraph_t discarded = nullptr;
+          (void)cudaStreamEndCapture(stream, &discarded);
+          if (discarded) (void)cudaGraphDestroy(discarded);
+          (void)cudaGetLastError();
+          capture_aborted = true;
+        }
+        if (!capture_aborted) {
+          cap_guard.disarm();
+          end_err = cudaStreamEndCapture(stream, &captured.graph);
+        }
+      }
+      if (capture_aborted || end_err != cudaSuccess || captured.graph == nullptr) {
+        (void)cudaGetLastError();
+        if (cuda_graph_mode_ == plan::CudaGraph::on) {
+          CUDA_CHECK(end_err != cudaSuccess ? end_err : cudaErrorStreamCaptureInvalidated);
+        }
+        perf::state().record_graph_off(perf::k_off_capture_failed);
+        fell_back_eager = true;
+      } else {
+        model::detail::GraphExecHandle exec_guard;
+        const cudaError_t inst_err = model::detail::instantiate_graph(&exec_guard.exec, captured.graph, stream);
+        if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
+          (void)cudaGetLastError();
+          if (cuda_graph_mode_ == plan::CudaGraph::on) {
+            CUDA_CHECK(inst_err != cudaSuccess ? inst_err : cudaErrorUnknown);
+          }
+          perf::state().record_graph_off(perf::k_off_capture_failed);
+          fell_back_eager = true;
+        } else {
+          graph_exec_ = exec_guard.release();
+          graph_key_ = key;
+          ++graph_captures_;
+          perf::state().record_graph_capture();
+          CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream));
+          return;
+        }
+      }
     }
-    cancel_flag_ = saved_cancel;
-    observer_ = saved_observer;
-    CUDA_CHECK(cudaStreamEndCapture(stream, &graph_));
-    CUDA_CHECK(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0));
-    graph_key_ = key;
-    ++graph_captures_;
-    perf::state().record_graph_capture();
-    CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream));
-    return;
   }
 
-  if (cuda_graph_mode_ == plan::CudaGraph::off) {
-    perf::state().record_graph_off(perf::k_off_user);
-  } else if (streamed) {
-    perf::state().record_graph_off(perf::k_off_streamed_blocks);
-  } else if (reuse_step_active) {
-    perf::state().record_graph_off(perf::k_off_dynamic_layout);
-  } else if (stream == nullptr) {
-    perf::state().record_graph_off(perf::k_off_default_stream);
+  if (!fell_back_eager) {
+    if (cuda_graph_mode_ == plan::CudaGraph::off) {
+      perf::state().record_graph_off(perf::k_off_user);
+    } else if (streamed) {
+      perf::state().record_graph_off(perf::k_off_streamed_blocks);
+    } else if (reuse_step_active) {
+      perf::state().record_graph_off(perf::k_off_dynamic_layout);
+    } else if (stream == nullptr) {
+      perf::state().record_graph_off(perf::k_off_default_stream);
+    }
   }
 
   if (!streamed) {
@@ -1886,10 +2101,9 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
 
   const Pieces& sp = weights_.stream_pieces();
   const int slots = (ring_slots_ > 0) ? ring_slots_ : weights_.min_ring_slots();
-  const std::size_t slot_total = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
-  const std::size_t post_off = checked::round_up(slot_total, k_align);
+  const std::size_t post_off = checked::round_up(checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots)), k_align);
   const std::size_t post_b = weights_.post_upload_scratch_bytes();
-  const std::size_t need_ring = checked::add(post_off, checked::round_up(post_b, k_align));
+  const std::size_t need_ring = ring_arena_bytes(slots, sp.slot_bytes, post_b, k_align);
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
 
   const RingPostUpload* post_upload = weights_.post_upload();
@@ -1915,10 +2129,12 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
                                      post_scratch, post_b);
       ring_key_ = rkey;
     }
+    PinnedUploader::ReadaheadGuard readahead(weights_.uploader(), &sp);
     ring_->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
     execute_forward(ctx, in, ring_.get(), stream, moe_token_chunk_);
   } catch (...) {
+    if (weights_.uploader() != nullptr) weights_.uploader()->stop_readahead();
     clear_ring();
     gpu::drain_teardown(stream);
     throw;

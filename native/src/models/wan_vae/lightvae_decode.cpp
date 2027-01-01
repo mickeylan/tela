@@ -1,10 +1,12 @@
 #include "models/wan_vae/wan_vae.h"
 
 #include "core/arena.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/safetensors.h"
+#include "gpu/memory_plan.h"
 
 #include <algorithm>
 #include <array>
@@ -14,8 +16,6 @@
 namespace tela::wan_vae {
 namespace {
 
-constexpr int k_light_tile_px = 1024;
-constexpr int k_full_tile_px = 384;
 constexpr int k_dec_tile_overlap_px = 64;
 
 void run_up_stage(nn::Ctx& c, const detail::StageWeights& stage, const __nv_bfloat16* x_in, int t_in, int h_in,
@@ -124,8 +124,7 @@ void decode_impl(nn::Ctx& c, const Config& cfg, const detail::DecoderWeights& w,
 
   const int full_h = lat_h * k_spatial_ratio;
   const int full_w = lat_w * k_spatial_ratio;
-  const int default_tile = (cfg.dec_dim >= 192) ? k_full_tile_px : k_light_tile_px;
-  const int eff_tile = tile_px > 0 ? tile_px : default_tile;
+  const int eff_tile = tile_px > 0 ? tile_px : std::max(full_h, full_w);
   const detail::TileGrid grid = detail::build_tile_grid(full_h, full_w, eff_tile, k_dec_tile_overlap_px);
   const int th_lat = grid.tile_h / k_spatial_ratio;
   const int tw_lat = grid.tile_w / k_spatial_ratio;
@@ -229,12 +228,26 @@ void Decoder::free_vram(cudaStream_t stream) {
 }
 
 bool Decoder::is_loaded() const noexcept { return impl_ && impl_->loaded; }
+std::size_t Decoder::vram_bytes() const noexcept { return impl_ ? impl_->weights_arena.capacity() : 0u; }
 const Config& Decoder::config() const noexcept { return impl_->cfg; }
 
 int Decoder::output_frames(int lat_t, const StreamState* state) noexcept {
   if (lat_t <= 0) return 0;
   if (state != nullptr && state->started()) return lat_t * k_temporal_ratio;
   return 1 + (lat_t - 1) * k_temporal_ratio;
+}
+
+int Decoder::pick_tile_px(int lat_t, int lat_h, int lat_w, bool has_external_state,
+                          std::optional<std::size_t> avail_scratch_bytes) const {
+  TELA_CHECK(is_loaded(), "wan_vae::Decoder: weights not loaded");
+  TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0, "wan_vae::Decoder: invalid latent dimensions");
+  const int full_h = lat_h * k_spatial_ratio;
+  const int full_w = lat_w * k_spatial_ratio;
+  const std::size_t avail =
+      avail_scratch_bytes.has_value() ? *avail_scratch_bytes : vram::usable_bytes(impl_->device, 0, 0, 0);
+  return vram::pick_spatial_tile(
+      full_h, full_w, std::optional<std::size_t>{avail}, k_spatial_tile_candidates,
+      [&](int cand) { return scratch_bytes(lat_t, lat_h, lat_w, has_external_state, cand); });
 }
 
 std::size_t Decoder::scratch_bytes(int lat_t, int lat_h, int lat_w, bool has_external_state, int tile_px) const {

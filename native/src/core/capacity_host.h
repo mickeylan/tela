@@ -11,6 +11,9 @@
 
 namespace tela::cuda {
 
+inline constexpr std::size_t k_pin_slice_bytes = std::size_t(2) << 30;
+inline constexpr std::size_t k_pin_max_slices = 256;
+
 struct DeviceObservationInput {
   std::size_t reported_free_bytes = 0;
   std::size_t total_bytes = 0;
@@ -23,6 +26,18 @@ struct DeviceObservationInput {
 };
 
 admission::Reading observe_device_reading(const DeviceObservationInput& in) noexcept;
+
+struct DeviceUsableInput {
+  admission::Account device_account{};
+  admission::Account process_account{};
+  std::size_t total_bytes = 0;
+  std::size_t owned_bytes = 0;
+  std::size_t cap_bytes = 0;
+  std::size_t fixed_bytes = 0;
+  bool is_wddm = false;
+};
+
+std::size_t usable_device_vram_bytes(const DeviceUsableInput& in) noexcept;
 
 constexpr admission::Reading observe_process_reading(std::size_t free_bytes,
                                                      std::optional<std::size_t> nvml_usage_bytes) noexcept {
@@ -83,7 +98,13 @@ void register_device_discover(DeviceDiscoverFn fn) noexcept;
 
 admission::Ledger& memory_ledger();
 std::optional<admission::Reading> observe_host_memory(const admission::Limit& limit);
+os::HostCapacity refresh_host_capacity();
 std::size_t refresh_host_memory();
+os::HostBudget build_live_host_budget(const os::HostCapacity& cap, const admission::Ledger* ledger,
+                                      std::size_t already_pinned_bytes, std::size_t process_rss_bytes,
+                                      bool allow_pin,
+                                      std::optional<std::size_t> dxgi_non_local_budget_bytes = std::nullopt,
+                                      bool is_windows = os::k_is_windows) noexcept;
 void sync_ram_budget_state() noexcept;
 
 admission::Ledger::Grant reserve_host_ram(std::size_t bytes);

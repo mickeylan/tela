@@ -167,6 +167,65 @@ bool has_tool(const char* name) {
   }
 }
 
+void add_exif_orientation(const fs::path& src, const fs::path& dst, std::uint8_t orientation) {
+  std::ifstream in(src, std::ios::binary);
+  const std::vector<std::uint8_t> jpeg((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  check::require(jpeg.size() > 2 && jpeg[0] == 0xff && jpeg[1] == 0xd8, "expected JPEG SOI");
+  const std::uint8_t app1[] = {
+      0xff, 0xe1, 0x00, 0x22, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+      0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, orientation, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00};
+  std::vector<std::uint8_t> out(jpeg.begin(), jpeg.begin() + 2);
+  out.insert(out.end(), std::begin(app1), std::end(app1));
+  out.insert(out.end(), jpeg.begin() + 2, jpeg.end());
+  check::write_text(dst, std::string_view(reinterpret_cast<const char*>(out.data()), out.size()));
+}
+
+struct FfmpegPicture {
+  int width = 0;
+  int height = 0;
+  std::vector<std::uint8_t> rgb;
+};
+
+FfmpegPicture ffmpeg_picture(const fs::path& image) {
+  os::Process proc({"ffmpeg", "-v", "error", "-nostdin", "-i", image.string(), "-frames:v", "1", "-f", "image2pipe",
+                    "-c:v", "ppm", "-"},
+                   false, true);
+  const std::vector<std::uint8_t> data = proc.read_all();
+  check::require(proc.finish() == 0, "ffmpeg PPM probe failed: " + image.filename().string());
+  check::require(data.size() > 3 && data[0] == 'P' && data[1] == '6', "expected P6 PPM from ffmpeg");
+  int w = 0, h = 0, maxval = 0, consumed = 0;
+  const std::string header(data.begin(), data.begin() + std::min<std::size_t>(data.size(), 64));
+  check::require(std::sscanf(header.c_str(), "P6 %d %d %d%n", &w, &h, &maxval, &consumed) == 3 && consumed > 0 &&
+                     w > 0 && h > 0 && maxval == 255,
+                 "could not parse ffmpeg PPM header for " + image.filename().string());
+  std::size_t offset = static_cast<std::size_t>(consumed);
+  if (offset < data.size() && data[offset] == '\r') ++offset;
+  if (offset < data.size() && (data[offset] == '\n' || data[offset] == ' ' || data[offset] == '\t')) ++offset;
+  const std::size_t expected = std::size_t(w) * std::size_t(h) * 3;
+  check::require(expected > 0 && data.size() - offset == expected,
+                 "unexpected ffmpeg PPM payload size for " + image.filename().string());
+  return {w, h, std::vector<std::uint8_t>(data.begin() + static_cast<std::ptrdiff_t>(offset), data.end())};
+}
+
+std::string picture_corners(const FfmpegPicture& picture) {
+  const auto color = [&](int x, int y) -> char {
+    const std::size_t i = (std::size_t(y) * picture.width + std::size_t(x)) * 3;
+    const int r = picture.rgb[i], g = picture.rgb[i + 1], b = picture.rgb[i + 2];
+    if (r > 200 && g < 80 && b < 80) return 'R';
+    if (g > 80 && r < 80 && b < 80) return 'G';
+    if (b > 200 && r < 80 && g < 80) return 'B';
+    if (r > 200 && g > 200 && b > 200) return 'W';
+    return '?';
+  };
+  std::string out;
+  out += color(0, 0);
+  out += color(picture.width - 1, 0);
+  out += color(0, picture.height - 1);
+  out += color(picture.width - 1, picture.height - 1);
+  return out;
+}
+
 fs::path make_stub_tool(const fs::path& path, bool executable = true) {
   check::write_text(path, "#!/bin/sh\necho stub\n");
   if constexpr (!os::k_is_windows) {
@@ -782,6 +841,36 @@ int main() {
         is_exact = picture.rgb[i] == 0x33 && picture.rgb[i + 1] == 0x66 && picture.rgb[i + 2] == 0x99;
       check::require(is_exact, "a 64x48 picture of #336699 did not read back exact");
 
+      const fs::path base_jpg = dir / "exif-base.jpg";
+      run_args({"ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=8x4,format=rgb24", "-vf",
+                "drawbox=x=4:y=0:w=4:h=2:color=green:t=fill,drawbox=x=0:y=2:w=4:h=2:color=blue:t=fill,"
+                "drawbox=x=4:y=2:w=4:h=2:color=white:t=fill",
+                "-frames:v", "1", base_jpg.string()});
+      const FfmpegPicture stored_oracle = ffmpeg_picture(base_jpg);
+      check::require(stored_oracle.width == 8 && stored_oracle.height == 4 &&
+                         picture_corners(stored_oracle) == "RGBW",
+                     "plain 8x4 JPEG must keep its stored quadrant layout");
+      const engine::Picture stored = engine::read_picture(base_jpg);
+      check::require(stored.width == stored_oracle.width && stored.height == stored_oracle.height &&
+                         stored.rgb == stored_oracle.rgb,
+                     "plain 8x4 JPEG must match ffmpeg's decoded pixels");
+      const struct {
+        std::uint8_t orientation;
+        const char* corners;
+      } orientations[] = {{3, "WBGR"}, {5, "RBGW"}, {6, "BRWG"}, {7, "WGBR"}, {8, "GWRB"}};
+      for (const auto& c : orientations) {
+        const fs::path exif_jpg = dir / ("exif-orientation-" + std::to_string(c.orientation) + ".jpg");
+        add_exif_orientation(base_jpg, exif_jpg, c.orientation);
+        const FfmpegPicture oracle = ffmpeg_picture(exif_jpg);
+        const engine::Picture rotated = engine::read_picture(exif_jpg);
+        check::require(rotated.width == oracle.width && rotated.height == oracle.height && rotated.rgb == oracle.rgb,
+                       "EXIF orientation " + std::to_string(c.orientation) + " must match ffmpeg's decoded pixels");
+        if (oracle.rgb != stored_oracle.rgb)
+          check::require(picture_corners(oracle) == c.corners,
+                         "EXIF orientation " + std::to_string(c.orientation) + " must rotate the test pattern to " +
+                             c.corners);
+      }
+
       const fs::path tone_wav = dir / "tone.wav";
       run_args({"ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
                 "-ac", "1", tone_wav.string()});
@@ -1185,6 +1274,70 @@ int main() {
         check::require(p_no_avg.is_vfr && !p_no_avg.has_avg_fps &&
                            std::abs(p_no_avg.fps - 30.0) < 1e-6 && std::abs(p_no_avg.duration_s - 4.5) < 1e-6,
                        "avg_frame_rate=0/0 probes is_vfr=true with CRLF stripping and format duration fallback");
+
+        for (const char* deg : {"90", "-90", "270", "-270"}) {
+          const std::string rot_raw = std::string(
+                                          "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\n"
+                                          "[SIDE_DATA]\nrotation=") +
+                                      deg + "\n[/SIDE_DATA]\n[/STREAM]\n";
+          const engine::ClipProbe pr = engine::media_detail::parse_clip_probe(rot_raw, "rot");
+          check::require(pr.width == 1080 && pr.height == 1920,
+                         std::string("side_data rotation=") + deg + " swaps probed W/H");
+        }
+        for (const char* deg : {"0", "180", "-180"}) {
+          const std::string rot_raw = std::string(
+                                          "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\n"
+                                          "[SIDE_DATA]\nrotation=") +
+                                      deg + "\n[/SIDE_DATA]\n[/STREAM]\n";
+          const engine::ClipProbe pr = engine::media_detail::parse_clip_probe(rot_raw, "rot");
+          check::require(pr.width == 1920 && pr.height == 1080,
+                         std::string("side_data rotation=") + deg + " preserves probed W/H");
+        }
+        const std::string picture_raw =
+            "[FRAME]\r\nwidth=640\r\nheight=360\r\n[SIDE_DATA]\r\nwidth=999\r\nheight=888\r\nrotation=90.0\r\n"
+            "[/SIDE_DATA]\r\n[/FRAME]\r\n[FRAME]\r\nwidth=77\r\nheight=55\r\nrotation=0\r\n[/FRAME]\r\n";
+        const auto picture_probe = engine::media_detail::parse_picture_probe(picture_raw, "picture");
+        check::require(picture_probe.first == 360 && picture_probe.second == 640,
+                       "picture probe swaps a decimal quarter turn and ignores side-data dimensions and later frames");
+        for (const char* deg : {"0", "180", "1e300", "-2147483648"}) {
+          const std::string plain_raw = std::string("[FRAME]\nwidth=640\nheight=360\n[SIDE_DATA]\nrotation=") + deg +
+                                        "\n[/SIDE_DATA]\n[/FRAME]\n";
+          const auto plain_probe = engine::media_detail::parse_picture_probe(plain_raw, "picture_plain");
+          check::require(plain_probe.first == 640 && plain_probe.second == 360,
+                         std::string("picture probe keeps W/H for rotation=") + deg);
+        }
+        const std::string tag_rot_raw =
+            "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\nTAG:rotate=90\n[/STREAM]\n";
+        const engine::ClipProbe pr_tag = engine::media_detail::parse_clip_probe(tag_rot_raw, "tag_rot");
+        check::require(pr_tag.width == 1080 && pr_tag.height == 1920, "TAG:rotate=90 swaps probed W/H");
+
+        const std::string override_rot_raw =
+            "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\nTAG:rotate=90\n"
+            "[SIDE_DATA]\nwidth=999\nheight=888\nrotation=180\n[/SIDE_DATA]\n[/STREAM]\n";
+        const engine::ClipProbe pr_ov = engine::media_detail::parse_clip_probe(override_rot_raw, "ov_rot");
+        check::require(pr_ov.width == 1920 && pr_ov.height == 1080,
+                       "side_data rotation overrides TAG:rotate without clobbering stream dimensions");
+
+        const fs::path rot_base_mp4 = dir / "rot_base_320x180.mp4";
+        const fs::path rot_90_mp4 = dir / "rot_90_320x180.mp4";
+        {
+          os::Process mk_base({ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=0.2",
+                               "-c:v", "libx264", "-pix_fmt", "yuv420p", parse::utf8_from_path(rot_base_mp4)},
+                              false, true);
+          check::require(mk_base.finish() == 0, "ffmpeg create base 320x180 clip");
+          os::Process mk_rot({ffmpeg, "-v", "error", "-y", "-display_rotation:v:0", "90", "-i",
+                              parse::utf8_from_path(rot_base_mp4), "-c", "copy", parse::utf8_from_path(rot_90_mp4)},
+                             false, true);
+          if (mk_rot.finish() != 0) {
+            os::Process mk_rot_legacy({ffmpeg, "-v", "error", "-y", "-i", parse::utf8_from_path(rot_base_mp4), "-c",
+                                       "copy", "-metadata:s:v:0", "rotate=90", parse::utf8_from_path(rot_90_mp4)},
+                                      false, true);
+            check::require(mk_rot_legacy.finish() == 0, "ffmpeg tag 90deg rotate metadata");
+          }
+          const engine::Clip rot_clip = engine::read_clip(rot_90_mp4, 4, 0.0);
+          check::require(rot_clip.width == 180 && rot_clip.height == 320 && rot_clip.count > 0,
+                         "read_clip swaps rotated 320x180+90deg MP4 to upright 180x320");
+        }
       }
 
       {

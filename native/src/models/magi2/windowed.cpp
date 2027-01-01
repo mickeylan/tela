@@ -5,9 +5,11 @@
 #include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/pinned_uploader.h"
+#include "gpu/memory_plan.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/options.h"
 #include "models/magi2/sampling.h"
+#include "models/magi2/vram_plan.h"
 
 #include <algorithm>
 #include <array>
@@ -186,7 +188,7 @@ std::vector<WindowRefSlice> slice_window_refs(std::size_t num_windows, std::span
 }
 
 WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req, Arena& step_arena,
-                                             Arena& sampler_arena,
+                                             Arena& sampler_arena, PinnedUploader& stage,
                                              FunctionRef<void(int step, int steps, double step_ms)> on_step,
                                              cudaStream_t stream) {
   TELA_CHECK(req.dit != nullptr && req.cfg != nullptr && req.plan != nullptr && req.quantum != nullptr,
@@ -272,21 +274,22 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     }
   }
 
-  StepArenaSpec arena_spec{};
-  arena_spec.vid_elems = win_v_elems;
-  arena_spec.vid_all_elems = max_vid_all_elems;
-  arena_spec.aud_elems = win_a_elems;
-  arena_spec.aud_all_elems = max_aud_all_elems;
-  arena_spec.v_vid_lat_elems = win_v_elems;
-  arena_spec.v_aud_lat_elems = win_a_elems;
-  arena_spec.prefix_aug_vid_elems = need_prefix_aug ? win_v_elems : 0u;
-  arena_spec.text_bf16_elems = max_text_elems;
-  arena_spec.coords_rows = static_cast<std::size_t>(max_total_rows);
-  arena_spec.max_total_rows = static_cast<std::size_t>(max_total_rows);
-  arena_spec.uncond_text_bf16_elems = need_uncond ? max_uncond_text_elems : 0u;
-  arena_spec.uncond_rows = need_uncond ? static_cast<std::size_t>(max_total_rows) : 0u;
-  arena_spec.mask_vid_elems = need_v_mask_buf ? win_v_elems : 0u;
-  arena_spec.mask_aud_elems = need_a_mask_buf ? win_a_elems : 0u;
+  const StepArenaSpec arena_spec = build_step_arena_spec(StepArenaParams{
+      .vid_elems = win_v_elems,
+      .vid_all_elems = max_vid_all_elems,
+      .aud_elems = win_a_elems,
+      .aud_all_elems = max_aud_all_elems,
+      .text_bf16_elems = max_text_elems,
+      .cond_rows = static_cast<std::size_t>(max_total_rows),
+      .max_total_rows = static_cast<std::size_t>(max_total_rows),
+      .is_windowed = true,
+      .need_prefix_aug = need_prefix_aug,
+      .need_uncond = need_uncond,
+      .uncond_text_bf16_elems = max_uncond_text_elems,
+      .uncond_rows = static_cast<std::size_t>(max_total_rows),
+      .need_v_mask = need_v_mask_buf,
+      .need_a_mask = need_a_mask_buf,
+  });
   const StepArenaLayout lay = plan_step_arena(arena_spec);
   step_arena.ensure(lay.total_bytes);
 
@@ -320,6 +323,10 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
   const bool want_spark_any =
       (req.attention.variant == plan::Variant::spark && req.attention.topk > 0.0f && req.attention.topk < 1.0f);
   const int qkv_chunk_rows = resolve_qkv_chunk_rows(req.attention, 0);
+  if (want_spark_any && max_total_rows < req.attention.min_rows) {
+    log("plan", "spark_skipped=dense rows=" + std::to_string(max_total_rows) +
+                    " min_rows=" + std::to_string(req.attention.min_rows));
+  }
   std::vector<std::pair<int, std::array<int, 3>>> ws_shapes;
   auto add_ws_shape = [&](int rows, std::array<int, 3> sz) {
     for (const auto& s : ws_shapes) {
@@ -333,10 +340,10 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
   }
   for (const auto& [rows, sz] : ws_shapes) {
     const bool shape_spark = want_spark_any && rows >= req.attention.min_rows;
-    req.dit->prepare_workspace(rows, rows, sz, shape_spark, 0, qkv_chunk_rows);
+    req.dit->prepare_workspace(rows, rows, sz, shape_spark, 0, qkv_chunk_rows, req.planned_moe_chunk,
+                               req.planned_ring_slots);
   }
 
-  PinnedUploader stage("magi2_window_stage");
   std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
 
   auto upload_window_context = [&](std::size_t wi) {
@@ -396,6 +403,7 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     fwd.main_video_rows = win_n_video;
     fwd.main_audio_rows = win_a;
     fwd.sizes = cur_sizes;
+    fwd.video_grid = {win_t, req.lat_h, req.lat_w};
     fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
     fwd.sigma = sigma_v;
     fwd.step = step_idx;
@@ -418,6 +426,25 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
                                  stream));
     }
   };
+
+  const std::size_t host_global_bytes =
+      checked::mul(std::size_t(3), checked::mul(checked::add(total_v_elems, total_a_elems), sizeof(float)));
+  const std::size_t host_phase1_bytes =
+      (seq_steps > 0)
+          ? checked::mul(checked::add(checked::mul(need_prefix_aug ? std::size_t(6) : std::size_t(4), win_v_elems),
+                                      checked::mul(std::size_t(4), win_a_elems)),
+                         sizeof(float))
+          : 0u;
+  const std::size_t host_phase2_bytes =
+      (seq_steps < eff_steps)
+          ? checked::mul(
+                checked::add(checked::add(total_v_elems, total_a_elems),
+                             checked::add(checked::mul(has_base_v_mask ? std::size_t(5) : std::size_t(3), win_v_elems),
+                                          checked::mul(has_base_a_mask ? std::size_t(4) : std::size_t(2), win_a_elems))),
+                sizeof(float))
+          : 0u;
+  gpu::require_host_memory(checked::add(host_global_bytes, std::max(host_phase1_bytes, host_phase2_bytes)),
+                           "magi2 windowed latents");
 
   std::vector<float> init_v_global(req.init_vid_noise.begin(), req.init_vid_noise.end());
   std::vector<float> init_a_global(req.init_aud_noise.begin(), req.init_aud_noise.end());

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/admission.h"
+#include "core/capacity_host.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
 #include "core/ring_feeder.h"
@@ -22,9 +23,6 @@
 namespace tela {
 
 namespace cuda {
-
-inline constexpr std::size_t k_pin_slice_bytes = std::size_t(2) << 30;
-inline constexpr std::size_t k_pin_max_slices = 256;
 
 struct PinSlice { std::size_t offset_bytes = 0, bytes = 0; };
 

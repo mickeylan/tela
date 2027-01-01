@@ -1,7 +1,5 @@
 #pragma once
 
-#include "core/checked.h"
-
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -12,37 +10,9 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
-#include <type_traits>
 #include <utility>
 
 namespace tela::qwen35::detail {
-
-enum class StreamMode : std::uint8_t {
-  resident = 0,
-  sync_single_slot = 1,
-  async_double_buffer = 2,
-};
-
-struct StreamBudgetInput {
-  std::size_t total_layer_bytes = 0;
-  std::size_t max_layer_bytes = 0;
-  std::size_t final_norm_bytes = 0;
-  std::size_t usable_vram_bytes = 0;
-  int loaded_layers = 0;
-  bool can_double_pin_host = false;
-};
-static_assert(std::is_trivially_copyable_v<StreamBudgetInput>);
-
-constexpr StreamMode pick_stream_mode(const StreamBudgetInput& in) noexcept {
-  const std::size_t resident_need = vram::sat_add(in.total_layer_bytes, in.final_norm_bytes);
-  if (resident_need <= in.usable_vram_bytes) return StreamMode::resident;
-  const std::size_t double_need =
-      vram::sat_add(vram::sat_add(in.max_layer_bytes, in.max_layer_bytes), in.final_norm_bytes);
-  if (in.loaded_layers > 1 && in.can_double_pin_host && double_need <= in.usable_vram_bytes) {
-    return StreamMode::async_double_buffer;
-  }
-  return StreamMode::sync_single_slot;
-}
 
 class PrepackFeeder {
  public:

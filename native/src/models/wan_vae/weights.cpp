@@ -1,5 +1,6 @@
 #include "models/wan_vae/wan_vae.h"
 
+#include "core/blas.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -19,7 +20,6 @@
 namespace tela::wan_vae {
 namespace {
 
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr int k_attn_q_tile = 512;
 
 std::string resolve_dec_key(std::string_view suffix, bool is_student, bool use_ema) {
@@ -486,6 +486,13 @@ std::span<CacheSlot> StreamState::tile_slots(int tile_idx) {
 
 namespace detail {
 
+std::size_t measure_encoder(const Config& cfg, EncoderWeights& out) {
+  WeightPacker p{};
+  p.bump = Bump::measure();
+  walk_encoder(p, cfg, out);
+  return p.bump.bytes();
+}
+
 void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& out,
                           cudaStream_t stream) {
   TELA_CHECK(cfg.has_encoder, "wan_vae: checkpoint does not contain encoder weights");
@@ -601,7 +608,7 @@ void run_conv1x1_f32(nn::Ctx& c, const ConvWeights& w, const __nv_bfloat16* x, i
                      float* out_f32, cudaStream_t stream) {
   auto sc = c.scope();
   const int n = c_out_limit > 0 ? c_out_limit : w.c_out;
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
   run_bf16_gemm_f32(w.w, x, out_f32, rows, n, w.c_in, 0.0f, ws, stream);
 }
@@ -658,7 +665,7 @@ void run_conv2d(nn::Ctx& c, const ConvWeights& w, const __nv_bfloat16* x, int fr
   const int k = 9 * w.c_in;
   auto col = c.alloc<__nv_bfloat16>(m, k);
   auto y_f32 = c.alloc<float>(m, w.c_out);
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
 
   const std::size_t in_frame = std::size_t(eff_h_in) * eff_w_in * w.c_in;
@@ -707,7 +714,7 @@ void run_causal_conv3d(nn::Ctx& c, const ConvWeights& w, const __nv_bfloat16* x,
   const int k = (spatial3 ? 9 : 1) * w.c_in;
   auto col = spatial3 ? c.alloc<__nv_bfloat16>(hw, k) : nn::Tensor<__nv_bfloat16>{};
   auto y_f32 = c.alloc<float>(frames * hw, w.c_out);
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
 
   const int c_len = (slot != nullptr && slot->kind == CacheKind::frames) ? slot->frames : 0;
@@ -796,7 +803,7 @@ void run_attn_block(nn::Ctx& c, const AttnWeights& a, const __nv_bfloat16* x, in
   auto attn_out = c.alloc<__nv_bfloat16>(frames * seq, dim);
   auto scores = c.alloc<float>(q_tile, seq_pad);
   auto probs = c.alloc<__nv_bfloat16>(q_tile, seq_pad);
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
 
   if (!c.is_measuring()) ops::rms_norm_3d(x, a.norm.gamma, x_norm.data, frames * seq, dim, false, stream);
   for (int ti = 0; ti < frames; ++ti) {

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -25,6 +26,7 @@ inline constexpr int k_spatial_ratio = 16;
 inline constexpr int k_temporal_ratio = 4;
 inline constexpr int k_patch_channels = 12;
 inline constexpr int k_default_z_dim = 48;
+inline constexpr std::array<int, 4> k_spatial_tile_candidates = {512, 384, 256, 128};
 
 inline constexpr std::array<float, 48> k_latent_mean = {
     -0.2289f, -0.0052f, -0.1323f, -0.2339f, -0.2799f,  0.0174f,  0.1838f,  0.1557f,
@@ -202,6 +204,7 @@ struct TileGrid {
   bool tiled = false;
 };
 
+std::size_t measure_encoder(const Config& cfg, EncoderWeights& out);
 void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& out,
                           cudaStream_t stream);
 void load_decoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, DecoderWeights& out,
@@ -252,8 +255,17 @@ class Encoder {
 
   void free_vram(cudaStream_t stream);
   bool is_loaded() const noexcept;
+  std::size_t vram_bytes() const noexcept;
   const Config& config() const noexcept;
 
+  static std::size_t estimate_vram_bytes(const Config& cfg, int frames, int height, int width,
+                                         bool stateless_frame = false,
+                                         int tile_px = k_spatial_tile_candidates.back());
+
+  int pick_tile_px(int frames, int height, int width, bool has_external_state = false,
+                   std::optional<std::size_t> avail_scratch_bytes = std::nullopt) const;
+  int pick_frame_tile_px(int height, int width,
+                         std::optional<std::size_t> avail_scratch_bytes = std::nullopt) const;
   std::size_t scratch_bytes(int frames, int height, int width, bool has_external_state = false, int tile_px = 0) const;
   std::size_t frame_scratch_bytes(int height, int width, int tile_px = 0) const;
 
@@ -278,9 +290,12 @@ class Decoder {
 
   void free_vram(cudaStream_t stream);
   bool is_loaded() const noexcept;
+  std::size_t vram_bytes() const noexcept;
   const Config& config() const noexcept;
 
   static int output_frames(int lat_t, const StreamState* state = nullptr) noexcept;
+  int pick_tile_px(int lat_t, int lat_h, int lat_w, bool has_external_state = false,
+                   std::optional<std::size_t> avail_scratch_bytes = std::nullopt) const;
   std::size_t scratch_bytes(int lat_t, int lat_h, int lat_w, bool has_external_state = false, int tile_px = 0) const;
 
   void decode(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w, float* rgb_tchw,
