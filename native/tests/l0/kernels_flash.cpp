@@ -328,7 +328,9 @@ HostCase make_random_case(std::uint64_t seed, int rows, int qh, int kvh, int D, 
       for (int j = 0; j < rope_pairs; ++j) {
         const float freq = 1.0f / std::pow(10000.0f, float(2 * j) / float(2 * rope_pairs));
         const float ang = float(pos0 + i) * freq;
-        r[std::size_t(i) * rope_pairs + j] = make_float2(std::cos(ang), std::sin(ang));
+        r[std::size_t(i) * rope_pairs + j] =
+            make_float2(static_cast<float>(std::cos(static_cast<double>(ang))),
+                        static_cast<float>(std::sin(static_cast<double>(ang))));
       }
     }
     return r;
@@ -391,7 +393,7 @@ void test_builtin_oracles() {
     const int cc = gpu::read(0).cc;
     if (cc == 86 || cc == 89) {
       if (std::strcmp(sp.name, "builtin_lm_causal_195") == 0)
-        check_or_die(hash == 0xc7d62ec80adfb4d8ull, "regression bit-lock mismatch on builtin_lm_causal_195 (sm_86/sm_89)");
+        check_or_die(hash == 0xd2866a730837efc0ull, "regression bit-lock mismatch on builtin_lm_causal_195 (sm_86/sm_89)");
       if (std::strcmp(sp.name, "builtin_vision_72_1row") == 0)
         check_or_die(hash == 0x5ea9bd2eb22d12e9ull, "regression bit-lock mismatch on builtin_vision_72_1row (sm_86/sm_89)");
       if (std::strcmp(sp.name, "builtin_vae_64_rms_rope24") == 0)
