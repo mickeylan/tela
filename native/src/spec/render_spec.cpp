@@ -1359,13 +1359,35 @@ void preflight_validate_parsed(const engine::Options& parsed, const engine::Fami
       engine::validate_spectral_trace(parsed, *eff_spec);
     }
     if (target && target->validate) { target->validate(parsed); return; }
+    auto family_candidates = [&](bool require_extra_options) {
+      std::vector<const engine::Family*> out;
+      for (const engine::Family& f : engine::families()) {
+        if (!f.validate) continue;
+        if (require_extra_options) {
+          bool recognizes_all = true;
+          for (const std::string& raw : parsed.extra) {
+            const auto [key, value, has_eq] = parse::split_pair(raw, true);
+            (void)value;
+            (void)has_eq;
+            if (!engine::find_option(key, &f)) {
+              recognizes_all = false;
+              break;
+            }
+          }
+          if (!recognizes_all) continue;
+        }
+        out.push_back(&f);
+      }
+      return out;
+    };
+    std::vector<const engine::Family*> candidates = family_candidates(true);
+    if (candidates.empty()) candidates = family_candidates(false);
     std::exception_ptr first_err;
     bool ran_any = false;
-    for (const engine::Family& f : engine::families()) {
-      if (!f.validate) continue;
+    for (const engine::Family* f : candidates) {
       ran_any = true;
       try {
-        f.validate(parsed);
+        f->validate(parsed);
         return;
       } catch (...) {
         if (!first_err) first_err = std::current_exception();

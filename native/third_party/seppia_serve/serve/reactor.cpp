@@ -28,6 +28,9 @@ using SteadyClock = std::chrono::steady_clock;
 
 constexpr std::string_view k_heartbeat_comment = ": keep-alive\n\n";
 constexpr std::string_view k_eof_probe_comment = ":\n\n";
+#ifdef _WIN32
+constexpr int64_t k_windows_linger_eof_grace_ms = 100;
+#endif
 
 const char* http_reason_phrase(int status) noexcept {
     switch (status) {
@@ -672,7 +675,7 @@ void AsyncResponseHandle::set_disconnect(OnDisconnect action) const {
 struct AsyncServer::Impl {
     static constexpr uint64_t k_listen_tag = 0;
     static constexpr int k_max_reactor_shards = 4;
-    static constexpr std::size_t k_max_linger_drain_bytes = std::size_t{256} << 10;
+    static constexpr std::size_t k_max_linger_drain_bytes = std::size_t{4} << 20;
 
     struct Shard {
         std::shared_ptr<AsyncResponseHandle::Inbox> inbox =
@@ -841,7 +844,25 @@ struct AsyncServer::Impl {
                 }
                 continue;
             }
-            if (n == 0 || !would_block) {
+            if (n == 0) {
+#ifdef _WIN32
+                if (!c.peer_read_eof) {
+                    c.peer_read_eof = true;
+                    c.keep_alive = false;
+                    c.close_after_write = true;
+                    if (c.in_reactor) {
+                        shard.inbox->reactor.remove(c.fd);
+                        c.in_reactor = false;
+                    }
+                    c.phase_started_at = SteadyClock::now();
+                }
+                return;
+#else
+                close_conn(shard, conn_id);
+                return;
+#endif
+            }
+            if (!would_block) {
                 close_conn(shard, conn_id);
                 return;
             }
@@ -850,7 +871,7 @@ struct AsyncServer::Impl {
     }
 
     void start_lingering_close(Shard& shard, Conn& c) {
-        os::shutdown_socket_write(c.fd);
+        const uint64_t conn_id = c.id;
         c.phase = Conn::Phase::lingering_close;
         c.phase_started_at = SteadyClock::now();
         c.keep_alive = false;
@@ -865,7 +886,16 @@ struct AsyncServer::Impl {
         close_response_stream(c);
         if (c.closed_flag) c.closed_flag->store(true, std::memory_order_release);
         update_conn_interest(shard, c, false);
+#ifdef _WIN32
         drain_lingering_read(shard, c);
+        const auto it = shard.conns.find(conn_id);
+        if (it != shard.conns.end() && !it->second->peer_read_eof) {
+            os::shutdown_socket_write(it->second->fd);
+        }
+#else
+        os::shutdown_socket_write(c.fd);
+        drain_lingering_read(shard, c);
+#endif
     }
 
     bool reclaim_lingering_conn(Shard& shard) {
@@ -1549,7 +1579,12 @@ struct AsyncServer::Impl {
                     }
                 }
             } else if (c.phase == Conn::Phase::lingering_close) {
+#ifdef _WIN32
+                if ((c.peer_read_eof && phase_ms >= k_windows_linger_eof_grace_ms) ||
+                    phase_ms >= linger_timeout_ms()) {
+#else
                 if (phase_ms >= linger_timeout_ms()) {
+#endif
                     to_close.push_back(conn_id);
                 }
             }
@@ -1574,7 +1609,7 @@ struct AsyncServer::Impl {
             std::array<std::byte, 1> probe{};
             bool would_block = false;
             const int64_t n = os::recv_nonblock(c.fd, probe, would_block);
-            if (n < 0 && !would_block) close_conn(shard, conn_id);
+            if (n == 0 || (n < 0 && !would_block)) close_conn(shard, conn_id);
         }
         for (uint64_t conn_id : to_heartbeat) {
             const auto it = shard.conns.find(conn_id);
@@ -1658,10 +1693,12 @@ struct AsyncServer::Impl {
                     }
                     if (c.phase == Conn::Phase::lingering_close) {
                         drain_lingering_read(shard, c);
+#ifndef _WIN32
                         if (shard.conns.contains(ev.tag) &&
                             os::has_mask(ev.mask, os::NetEventMask::hangup)) {
                             close_conn(shard, ev.tag);
                         }
+#endif
                         continue;
                     }
                     if (os::has_mask(ev.mask, os::NetEventMask::hangup)) {

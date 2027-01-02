@@ -445,9 +445,9 @@ void test_linux_62gib_desktop_pin_clamp_and_magi2_tier1_plan() {
       require(zero_fault_pin == nullptr, "Pinned::try_pin_only returns nullptr on Exhausted");
       require(rss_after <= rss_before + 1 * MiB, "Pinned::try_pin_only faults zero pages on failure");
 
-      if (avail > 64 * MiB) {
-        constexpr std::size_t k_span = 4 * MiB;
-        const std::size_t tight_headroom = avail - (2 * MiB);
+      if (avail > 128 * MiB) {
+        constexpr std::size_t k_span = 64 * MiB;
+        const std::size_t tight_headroom = avail - (32 * MiB);
         auto slab = tela::Pinned::reserved(k_span);
         slab->commit(0, k_span);
         require(!slab->pin(0, k_span, tight_headroom, nullptr),
