@@ -128,6 +128,8 @@ class Server final : public HttpRoutes {
     void on_videos_create(const HttpRequest& req, std::string_view remix_from,
                           AsyncResponseHandle handle, std::string_view req_id, RouteId route_id,
                           Clock::SteadyPoint t0);
+    void on_videos_decode(const HttpRequest& req, AsyncResponseHandle handle,
+                          std::string_view req_id, Clock::SteadyPoint t0);
     HttpResponse on_videos_list(const HttpRequest& req);
     HttpResponse on_videos_get(std::string_view video_id);
     void on_videos_content(const HttpRequest& req, std::string_view video_id,

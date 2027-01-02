@@ -551,11 +551,12 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
 
     std::uint64_t run_epoch = 0;
     ModelPhase prev_phase = ModelPhase::unloaded;
+    const bool is_decode = claimed.snapshot.decode_build.has_value();
     {
         std::lock_guard lk(router_mu_);
         ++render_epoch_;
         prev_phase = phase_;
-        if (phase_ == ModelPhase::unloaded || phase_ == ModelPhase::parked) {
+        if (!is_decode && (phase_ == ModelPhase::unloaded || phase_ == ModelPhase::parked)) {
             phase_ = ModelPhase::loading;
         }
         run_epoch = video_cancel_.begin_run(backend_.cancel_hook);
@@ -567,6 +568,7 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
     }
 
     bool succeeded = false;
+    std::atomic<bool> model_parked{false};
     const ScopeGuard release_gpu([&] {
         video_cancel_.end_run(run_epoch);
         {
@@ -574,10 +576,16 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
             active_video_id_.clear();
             active_video_run_epoch_ = 0;
             gpu_busy_ = false;
-            if (succeeded) {
-                phase_ = ModelPhase::ready;
-            } else if (phase_ == ModelPhase::loading) {
-                phase_ = prev_phase;
+            if (is_decode) {
+                if (model_parked.load(std::memory_order_acquire)) {
+                    phase_ = ModelPhase::parked;
+                }
+            } else {
+                if (succeeded) {
+                    phase_ = ModelPhase::ready;
+                } else if (phase_ == ModelPhase::loading) {
+                    phase_ = prev_phase;
+                }
             }
             if (jobs_.stats().queued == 0) last_idle_tp_ = clock_.steady_now();
         }
@@ -615,6 +623,7 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
     RenderContext ctx;
     ctx.cancel = &video_cancel_;
     ctx.run_epoch = run_epoch;
+    ctx.model_parked = &model_parked;
     ctx.on_progress = [this, id = claimed.id, epoch = claimed.claim_epoch, run_epoch](int pct) {
         if (video_cancel_.check_cancelled(run_epoch)) return;
         (void)jobs_.record_progress(id, epoch, pct);
@@ -647,6 +656,62 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
     };
 
     try {
+        if (is_decode) {
+            if (!backend_.decode_latents) {
+                throw std::runtime_error("decode backend not configured");
+            }
+            const engine::DecodeSummary summary =
+                backend_.decode_latents(*claimed.snapshot.decode_build, ctx);
+            if (video_cancel_.is_cancelled()) {
+                metrics_.record_cancellation();
+                (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "cancelled");
+                remove_file_quiet(claimed.snapshot.output_path);
+                return;
+            }
+            std::error_code sz_ec;
+            const std::uint64_t bytes = fs::file_size(claimed.snapshot.output_path, sz_ec);
+            if (sz_ec || bytes == 0) {
+                throw std::runtime_error("decode produced empty or missing output artifact");
+            }
+            succeeded = true;
+            metrics_.record_render();
+            const double wall_ms =
+                std::chrono::duration<double, std::milli>(clock_.steady_now() - t0).count();
+            metrics_.observe_e2e(wall_ms / 1000.0);
+
+            std::string fmt = parse::ascii_lower(
+                parse::utf8_from_path(claimed.snapshot.output_path.extension()));
+            if (!fmt.empty() && fmt.front() == '.') fmt.erase(0, 1);
+            nlohmann::json meta = {
+                {"family", summary.family},
+                {"segments", summary.segments},
+                {"overlap_frames", summary.overlap_frames},
+                {"has_audio", summary.has_audio},
+                {"latent_only", summary.latent_only},
+                {"output_format", fmt},
+                {"frames", summary.frames},
+                {"tela",
+                 {
+                     {"wall_ms", wall_ms},
+                     {"decode_ms", summary.decode_ms},
+                     {"elapsed_ms", summary.elapsed_ms},
+                 }},
+            };
+            if (summary.width > 0) meta["width"] = summary.width;
+            if (summary.height > 0) meta["height"] = summary.height;
+            if (summary.width > 0 && summary.height > 0) {
+                meta["size"] =
+                    std::to_string(summary.width) + "x" + std::to_string(summary.height);
+            }
+            const double fps = summary.fps > 0.0
+                                   ? summary.fps
+                                   : (claimed.snapshot.fps > 0.0 ? claimed.snapshot.fps : 24.0);
+            meta["seconds"] = summary.frames > 0 ? format_seconds_str(double(summary.frames) / fps)
+                                                 : std::string("0");
+            (void)jobs_.complete(claimed.id, claimed.claim_epoch, claimed.snapshot.output_path,
+                                 bytes, std::move(meta));
+            return;
+        }
         VideoRenderResult res;
         if (req.has_render_spec && !req.shots.empty() && backend_.render) {
             const cli::RefBundle base_refs = cli::parse_refs(req.spec.refs);
@@ -728,6 +793,16 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
         }
         (void)jobs_.complete(claimed.id, claimed.claim_epoch, claimed.snapshot.output_path,
                              sz_ec ? 0ULL : bytes, std::move(meta));
+    } catch (const parse::ValidationError& e) {
+        if (video_cancel_.is_cancelled()) {
+            metrics_.record_cancellation();
+            (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "cancelled");
+        } else {
+            log_video_failure(e.what());
+            (void)jobs_.fail(claimed.id, claimed.claim_epoch,
+                             is_decode ? "invalid_request_error" : "server_error", e.what());
+        }
+        remove_file_quiet(claimed.snapshot.output_path);
     } catch (const std::exception& e) {
         if (video_cancel_.is_cancelled()) {
             metrics_.record_cancellation();

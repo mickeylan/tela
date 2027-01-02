@@ -134,6 +134,7 @@ class CudaServeRuntime {
   void probe_start_free_startup();
   RenderResult execute_render(const RenderSpec& job, const serve::RenderContext& ctx);
   void cancel_active_engine() noexcept;
+  void park_engine_locked();
 
   ServeConfig cfg_;
   ServeOptionConfig policy_;
@@ -150,6 +151,8 @@ class CudaServeRuntime {
   tela_engine* eng_ = nullptr;
   std::vector<std::string> last_options_;
   std::atomic<bool> vram_resident_{false};
+  bool decode_active_ = false;
+  std::atomic<bool> decode_cancel_{false};
 };
 
 }  // namespace tela::cli

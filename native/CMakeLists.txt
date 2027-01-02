@@ -337,6 +337,7 @@ add_library(tela_options_host STATIC
   src/models/common/window.cpp
   src/plan/settings.cpp
   src/engine/options.cpp
+  src/engine/decode_probe.cpp
   src/engine/probe_host.cpp
 )
 tela_apply_warnings(tela_options_host)
@@ -364,6 +365,7 @@ target_link_libraries(tela_families_stub_host PUBLIC tela_core_host seppia_weigh
 
 add_library(tela_serve_host STATIC
   src/serve/admin.cpp
+  src/serve/decode.cpp
   src/serve/http.cpp
   src/serve/images.cpp
   src/serve/jobs.cpp
@@ -1100,6 +1102,7 @@ if(TELA_TESTS)
   tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
   tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
   target_compile_definitions(test_serve_async_sse PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(serve_decode tests/cpu/serve/decode.cpp tela_serve_host tela_spec_host tela_options_host MT RUN_SERIAL)
   tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   target_compile_definitions(test_serve_multipart PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
@@ -1247,6 +1250,7 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_tokenizer tests/cpu/text/text_encoder_tokenizer.cpp tela_h3_pipeline tela_qwen3vl MT)
   tela_add_test(cpu text_encoder_tokens tests/cpu/text/text_encoder_tokens.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
+  tela_add_test(cpu qwen35_mmproj_vision tests/cpu/models/qwen35_mmproj_vision.cpp tela_qwen35)
   tela_add_test(cpu vae_fit tests/cpu/models/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu h3_video_vae_decode_budget tests/cpu/models/h3_video_vae_decode_budget.cpp tela_h3_video_vae)
   tela_add_test(cpu tile_split1d_bounds_and_unity tests/cpu/models/tile_split1d_bounds_and_unity.cpp tela_common)

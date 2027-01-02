@@ -1583,10 +1583,14 @@ Decoded Codecs::decode_latent(std::span<const float> video, int t, int h, int w,
   out.frame_count = impl_->use_image_vae(t) ? 1 : vae::Decoder::output_frames(t);
   out.width = w * 16;
   out.height = h * 16;
+  if (cancel && cancel->load(std::memory_order_acquire))
+    throw std::runtime_error("render cancelled");
   if (audio_t > 0 && !audio.empty()) {
     impl_->decode_audio_to(out, audio, audio_t, audio_scale, arena, stream);
     gpu::sync_download(stream);
   }
+  if (cancel && cancel->load(std::memory_order_acquire))
+    throw std::runtime_error("render cancelled");
   impl_->decode_video_to_sink(video, t, h, w, arena, stream, sink, cancel, out);
   return out;
 }

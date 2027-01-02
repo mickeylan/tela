@@ -26,41 +26,12 @@ DecodeSummary decode_latents(const DecodeBuild& req) {
   if (req.output.empty())
     throw ValidationError("decode: -o <output> is required", "output");
 
-  std::string family_name;
-  for (std::size_t i = 0; i < req.inputs.size(); ++i) {
-    check_file(req.inputs[i].path, "decode");
-    const Safetensors st(req.inputs[i].path);
-    std::string cur;
-    if (const auto it = st.metadata().find("family"); it != st.metadata().end()) {
-      cur = parse::ascii_lower(parse::trim(it->second));
-    }
-    if (cur.empty()) {
-      const auto fmt_it = st.metadata().find("format");
-      if (fmt_it != st.metadata().end() && parse::trim(fmt_it->second) == "tela_av_latent_v1") {
-        cur = "h3";
-      } else {
-        throw ValidationError(
-            std::format("decode: '{}' is missing 'family' metadata (expected a tela latent file)",
-                        parse::utf8_from_path(req.inputs[i].path)),
-            "inputs");
-      }
-    }
-    if (i == 0) {
-      family_name = std::move(cur);
-    } else if (cur != family_name) {
-      throw ValidationError(
-          std::format("decode: cannot mix latent families '{}' and '{}' across inputs", family_name, cur), "inputs");
-    }
+  const DecodeProbe probe = probe_decode_segments(req.inputs, detail::builtin_families(), true, true);
+  if (!probe.family || !probe.family->decode_latents) {
+    throw ValidationError(std::format("decode: model family '{}' does not support `tela decode`", probe.family_name),
+                          "family");
   }
-
-  for (const Family& f : detail::builtin_families()) {
-    if (std::string_view(f.name) != family_name) continue;
-    if (!f.decode_latents)
-      throw ValidationError(std::format("decode: model family '{}' does not support `tela decode`", family_name),
-                            "family");
-    return f.decode_latents(req);
-  }
-  throw ValidationError(std::format("decode: unsupported latent family '{}'", family_name), "family");
+  return probe.family->decode_latents(req);
 }
 
 namespace detail {

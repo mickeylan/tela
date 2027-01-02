@@ -113,7 +113,7 @@ class PinnedUploader {
   void start_readahead(const Pieces& pieces);
   void stop_readahead() noexcept;
   void clear_ra_slots() noexcept;
-  void upload(void* dst_dev, const ByteSource& src, cudaStream_t stream);
+  void upload(void* dst_dev, const ByteSource& src, cudaStream_t stream, bool bypass_page_cache = false);
   void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream) {
     upload(dst_dev, ByteSource{static_cast<const std::byte*>(src_host), bytes, nullptr, 0}, stream);
   }
@@ -261,7 +261,11 @@ class PinnedUploader {
   bool init_failed_ = false;
   bool unpinned_noted_ = false;
   bool ra_pageable_logged_ = false;
+  bool ra_pin_failed_ = false;
+  bool ra_pageable_failed_ = false;
   PinRetryState last_fail_{};
+  PinRetryState ra_last_pin_fail_{};
+  PinRetryState ra_last_pageable_fail_{};
   std::atomic<bool> ready_{false};
   std::unique_ptr<Pinned> host_bounce_;
   std::size_t host_bounce_payload_bytes_ = 0;

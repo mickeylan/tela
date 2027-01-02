@@ -23,6 +23,7 @@ enum class RouteId : std::uint8_t {
     images_edits,
     images_content,
     videos_create,
+    videos_decode,
     videos_remix,
     videos_list,
     videos_get,
@@ -52,6 +53,7 @@ constexpr std::string_view name_of(RouteId id) noexcept {
         case RouteId::images_edits: return "images_edits";
         case RouteId::images_content: return "images_content";
         case RouteId::videos_create: return "videos_create";
+        case RouteId::videos_decode: return "videos_decode";
         case RouteId::videos_remix: return "videos_remix";
         case RouteId::videos_list: return "videos_list";
         case RouteId::videos_get: return "videos_get";
@@ -127,7 +129,7 @@ constexpr RouteMatch match_route(std::string_view method, std::string_view path)
             return {RouteId::videos_events, id};
         }
         if (const std::string_view id = detail::route_single_segment_suffix(path, "/v1/videos/");
-            !id.empty()) {
+            !id.empty() && id != "decode") {
             return {RouteId::videos_get, id};
         }
         return {RouteId::unknown, {}};
@@ -137,6 +139,7 @@ constexpr RouteMatch match_route(std::string_view method, std::string_view path)
         if (path == "/v1/images/generations") return {RouteId::images_generations, {}};
         if (path == "/v1/images/edits") return {RouteId::images_edits, {}};
         if (path == "/v1/videos") return {RouteId::videos_create, {}};
+        if (path == "/v1/videos/decode") return {RouteId::videos_decode, {}};
         if (const std::string_view id =
                 detail::route_single_segment_between(path, "/v1/videos/", "/remix");
             !id.empty()) {
@@ -147,7 +150,7 @@ constexpr RouteMatch match_route(std::string_view method, std::string_view path)
     }
     if (method == "DELETE") {
         if (const std::string_view id = detail::route_single_segment_suffix(path, "/v1/videos/");
-            !id.empty()) {
+            !id.empty() && id != "decode") {
             return {RouteId::videos_delete, id};
         }
         return {RouteId::unknown, {}};
@@ -175,6 +178,7 @@ constexpr bool is_fast_route(RouteId id) noexcept {
         case RouteId::images_edits:
         case RouteId::images_content:
         case RouteId::videos_create:
+        case RouteId::videos_decode:
         case RouteId::videos_remix:
         case RouteId::videos_content:
         case RouteId::videos_events:
@@ -195,6 +199,7 @@ constexpr bool requires_auth(RouteId id) noexcept {
         case RouteId::images_edits:
         case RouteId::images_content:
         case RouteId::videos_create:
+        case RouteId::videos_decode:
         case RouteId::videos_remix:
         case RouteId::videos_list:
         case RouteId::videos_get:
@@ -220,6 +225,7 @@ constexpr std::size_t route_max_body_bytes(RouteId id, std::size_t max_upload_by
         case RouteId::images_generations:
         case RouteId::images_edits:
         case RouteId::videos_create:
+        case RouteId::videos_decode:
         case RouteId::videos_remix:
         case RouteId::legacy_render:
             return max_upload_bytes;
@@ -258,6 +264,7 @@ constexpr std::string_view allowed_methods_for_path(std::string_view path,
     }
     if (path == "/free" || (path == "/render" && allow_legacy_render) ||
         path == "/v1/images/generations" || path == "/v1/images/edits" ||
+        path == "/v1/videos/decode" ||
         !detail::route_single_segment_between(path, "/v1/videos/", "/remix").empty()) {
         return "POST";
     }

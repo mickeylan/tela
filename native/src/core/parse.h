@@ -715,4 +715,13 @@ inline int default_gpu_limit() {
   return gpu_limit("TELA_GPU_LIMIT", env);
 }
 
+inline std::string strip_path_prefix(std::string_view msg, const std::filesystem::path& path) {
+  const std::string utf8 = utf8_from_path(path);
+  if (!utf8.empty() && msg.starts_with(utf8)) {
+    msg.remove_prefix(utf8.size());
+    while (msg.starts_with(':') || msg.starts_with(' ')) msg.remove_prefix(1);
+  }
+  return std::string(msg);
+}
+
 }

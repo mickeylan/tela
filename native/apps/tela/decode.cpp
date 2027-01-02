@@ -4,6 +4,8 @@
 #include "engine/options.h"
 #include "spec/render_spec.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cstdio>
 #include <optional>
@@ -24,42 +26,6 @@ constexpr const char* k_decode_usage =
     "                   [--video-vae-decode <path>] [--turbo-vae <path>] [--image-vae auto|off|<path>]\n"
     "                   [--audio-vae <path>] [--audio-latent-stats <path>]\n"
     "                   [--quant vae-video-dec=int8|int8:bf16|int4|fp16] [--offline [on|off]]\n";
-
-int parse_overlap_value(std::string_view key, std::string_view value) {
-  const std::string low = parse::ascii_lower(parse::trim(value));
-  if (low == "auto") return -1;
-  int frames = 0;
-  if (!read_integer(low, frames) || frames <= 0)
-    throw std::runtime_error("decode: " + std::string(key) + " must be 'auto' or a positive integer (5 + 17k), got '" +
-                             std::string(value) + "'");
-  return frames;
-}
-
-engine::DecodeLatentInput parse_input_spec(std::string_view raw, std::size_t index, bool& has_explicit_overlap) {
-  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(raw);
-  if (tokens.empty() || tokens[0].empty())
-    throw std::runtime_error("decode: empty latent input path");
-  engine::DecodeLatentInput in;
-  in.path = parse::path_from_utf8(tokens[0]);
-  has_explicit_overlap = false;
-  for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
-    const std::string_view tok = tokens[ti];
-    if (tok.empty()) throw std::runtime_error("decode: empty modifier after ':' in '" + std::string(raw) + "'");
-    const std::string low_tok = parse::ascii_lower(tok);
-    if (low_tok.starts_with("overlap=")) {
-      if (index == 0)
-        throw std::runtime_error("decode: :overlap= is not allowed on the first input segment ('" + std::string(raw) + "')");
-      if (has_explicit_overlap)
-        throw std::runtime_error("decode: duplicate :overlap= modifier in '" + std::string(raw) + "'");
-      has_explicit_overlap = true;
-      in.overlap_frames = parse_overlap_value(":overlap", tok.substr(8));
-    } else {
-      throw std::runtime_error("decode: unknown input modifier ':" + std::string(tok) + "' in '" + std::string(raw) +
-                               "' (expected :overlap=<N|auto>)");
-    }
-  }
-  return in;
-}
 
 bool is_allowed_decode_option(std::string_view norm) noexcept {
   if (norm == "models" || norm == "device" || norm == "vram-budget" || norm == "ram-budget" ||
@@ -92,7 +58,7 @@ ParsedArgs parse_args(const std::vector<std::string>& args) {
         throw std::runtime_error("decode: unknown flag '" + std::string(peek) + "'");
       ++cur.i;
       bool has_exp = false;
-      req.inputs.push_back(parse_input_spec(peek, req.inputs.size(), has_exp));
+      req.inputs.push_back(parse_decode_input(peek, req.inputs.size(), has_exp));
       explicit_overlap.push_back(has_exp);
       continue;
     }
@@ -103,13 +69,15 @@ ParsedArgs parse_args(const std::vector<std::string>& args) {
     if (key == "output" || key == "out") {
       req.output = parse::path_from_utf8(cur.need(key, eq));
     } else if (key == "overlap") {
-      default_overlap = parse_overlap_value("--overlap", cur.need(key, eq));
+      default_overlap = parse_decode_overlap_value("--overlap", cur.need(key, eq));
     } else if (parse_video_encode_flag(key, eq, cur, req.video_encode, video_flags)) {
       continue;
     } else if (key == "offline") {
       if (eq) out.offline = parse::toggle(key, *eq);
       else if (cur.peek() && is_toggle_word(args[cur.i])) out.offline = parse::toggle(key, args[cur.i++]);
       else out.offline = true;
+    } else if (key == "dry-run") {
+      out.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (is_allowed_decode_option(key)) {
       req.options.push_back(key + "=" + cur.need(key, eq));
     } else {
@@ -136,6 +104,24 @@ int run(const std::vector<std::string>& args) {
     }
   }
   const ParsedArgs parsed = parse_args(args);
+  if (parsed.dry_run) {
+    std::vector<std::string_view> views(parsed.build.options.begin(), parsed.build.options.end());
+    (void)engine::parse(views);
+    nlohmann::json inputs = nlohmann::json::array();
+    for (const engine::DecodeLatentInput& item : parsed.build.inputs) {
+      inputs.push_back({{"path", parse::utf8_from_path(item.path)}, {"overlap_frames", item.overlap_frames}});
+    }
+    const nlohmann::json out = {
+        {"dry_run", true},
+        {"command", "decode"},
+        {"inputs", std::move(inputs)},
+        {"output", parse::utf8_from_path(parsed.build.output)},
+        {"options", parsed.build.options},
+    };
+    const std::string text = out.dump(2) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    return 0;
+  }
   if (parsed.offline) fetch::set_offline(*parsed.offline);
   const engine::DecodeSummary s = engine::decode_latents(parsed.build);
   std::string ov_text;

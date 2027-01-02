@@ -107,7 +107,11 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
 
   std::vector<av_latent::Data> segments;
   segments.reserve(opened.size());
-  for (const Safetensors& st : opened) segments.push_back(av_latent::read(st, "decode"));
+  for (const Safetensors& st : opened) {
+    if (req.cancel && req.cancel->load(std::memory_order_acquire))
+      throw std::runtime_error("render cancelled");
+    segments.push_back(av_latent::read(st, "decode"));
+  }
   opened.clear();
 
   av_latent::StitchResult stitched = av_latent::stitch(segments, join_overlaps);
@@ -130,6 +134,7 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
         .width = out_info.width(),
         .height = out_info.height(),
         .frames = out_info.frames,
+        .fps = 24.0,
         .segments = int(req.inputs.size()),
         .overlap_frames = std::move(stitched.overlap_frames),
         .has_audio = has_audio,
@@ -171,11 +176,12 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
     ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
     Arena arena;
     std::optional<engine::VideoWriter> writer;
-    if (out_kind == OutputKind::video) writer.emplace(req.output, engine::VideoWriterOptions{.encode = req.video_encode});
+    if (out_kind == OutputKind::video)
+      writer.emplace(req.output, engine::VideoWriterOptions{.encode = req.video_encode, .cancel = req.cancel});
     const auto d0 = Clock::now();
     decoded = codecs.decode_latent(stitched.data.video, out_info.t, out_info.h, out_info.w, stitched.data.audio,
                                    has_audio ? out_info.audio_t : 0, 1.0f, arena, stream,
-                                   writer ? &*writer : nullptr);
+                                   writer ? &*writer : nullptr, req.cancel);
     gpu::sync_download(stream);
     decode_ms = engine::elapsed_ms(d0);
   }
@@ -185,6 +191,8 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
   stitched.data.audio.shrink_to_fit();
 
   if (out_kind == OutputKind::image) {
+    if (req.cancel && req.cancel->load(std::memory_order_acquire))
+      throw std::runtime_error("render cancelled");
     tela_outputs out{};
     out.frames = decoded.frames.data();
     out.frame_count = decoded.frame_count;
@@ -204,6 +212,7 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
       .width = decoded.width,
       .height = decoded.height,
       .frames = decoded.frame_count,
+      .fps = 24.0,
       .segments = int(req.inputs.size()),
       .overlap_frames = std::move(stitched.overlap_frames),
       .has_audio = wrote_audio,

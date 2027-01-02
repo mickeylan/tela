@@ -461,6 +461,18 @@ void test_full_route_contract() {
     require(m405.status == 405, "DELETE /v1/models must return 405");
     require(m405.header("Allow") == "GET", "405 Allow: GET");
 
+    const ClientResponse dec_unauth = tela::serve_test::request(
+        port, "POST", "/v1/videos/decode", std::span<const Header>(&ct_json, 1), "{}");
+    require(dec_unauth.status == 401, "POST /v1/videos/decode without auth must return 401");
+    const ClientResponse dec_get_405 = tela::serve_test::request(
+        port, "GET", "/v1/videos/decode", std::span<const Header>(&auth_hdr, 1));
+    require(dec_get_405.status == 405 && dec_get_405.header("Allow") == "POST",
+            "GET /v1/videos/decode must return 405 Allow: POST");
+    const ClientResponse dec_del_405 = tela::serve_test::request(
+        port, "DELETE", "/v1/videos/decode", std::span<const Header>(&auth_hdr, 1));
+    require(dec_del_405.status == 405 && dec_del_405.header("Allow") == "POST",
+            "DELETE /v1/videos/decode must return 405 Allow: POST");
+
     const ClientResponse m404 = tela::serve_test::request(
         port, "GET", "/v1/does_not_exist", std::span<const Header>(&auth_hdr, 1));
     require(m404.status == 404, "unknown path must return 404");

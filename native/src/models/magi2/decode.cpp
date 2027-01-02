@@ -398,6 +398,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
         .width = lat_w * k_vae_spatial_stride,
         .height = lat_h * k_vae_spatial_stride,
         .frames = out_frames,
+        .fps = static_cast<double>(fps),
         .segments = static_cast<int>(req.inputs.size()),
         .overlap_frames = stitched.video_overlaps,
         .has_audio = has_audio,
@@ -454,6 +455,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
     if (decode_audio) stage.upload(d_aud_lat, stitched.data.audio.data(), aud_bytes, stream);
 
     const auto d0 = Clock::now();
+    check_decode_cancel(req.cancel);
     tvae = tela::magi2::TurboVAED::load(extras.turbo_vae, stream);
     if (stitched.data.video_channels != tvae->config().latent_channels) {
       throw parse::ValidationError("magi2 decode: 'video' channels (" + std::to_string(stitched.data.video_channels) +
@@ -461,14 +463,16 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                                        std::to_string(tvae->config().latent_channels) + ")",
                                    "inputs");
     }
+    check_decode_cancel(req.cancel);
     const int tail = (out_kind == OutputKind::image) ? 0 : tail_frames(fps);
-    video = video_latent(*tvae, d_vid_lat, lat_t, lat_h, lat_w, tail, codec_arena, stage, stream, nullptr, 0,
+    video = video_latent(*tvae, d_vid_lat, lat_t, lat_h, lat_w, tail, codec_arena, stage, stream, req.cancel, 0,
                          opts.vram_budget_bytes);
     tvae->free_vram(stream);
     tvae.reset();
     codec_arena.release();
 
     if (decode_audio) {
+      check_decode_cancel(req.cancel);
       avae = tela::magi2::AudioVae::load(extras.audio_vae, extras.audio_latent_stats, stream);
       if (stitched.data.audio_channels != avae->config().latent_dim) {
         throw parse::ValidationError("magi2 decode: 'audio' channels (" +
@@ -476,7 +480,9 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                                          std::to_string(avae->config().latent_dim) + ")",
                                      "inputs");
       }
-      audio_pcm = audio_latent(*avae, d_aud_lat, n_audio, codec_arena, stage, stream, nullptr, opts.vram_budget_bytes);
+      check_decode_cancel(req.cancel);
+      audio_pcm = audio_latent(*avae, d_aud_lat, n_audio, codec_arena, stage, stream, req.cancel,
+                               opts.vram_budget_bytes);
       avae->free_vram(stream);
       avae.reset();
       codec_arena.release();
@@ -487,6 +493,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
   }
 
   if (out_kind == OutputKind::image) {
+    check_decode_cancel(req.cancel);
     tela_outputs out{};
     out.frames = video.frames.data();
     out.frame_count = video.frame_count;
@@ -494,7 +501,8 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
     out.height = video.height;
     engine::write_image(out, req.output);
   } else {
-    engine::VideoWriter writer(req.output, engine::VideoWriterOptions{.encode = req.video_encode});
+    check_decode_cancel(req.cancel);
+    engine::VideoWriter writer(req.output, engine::VideoWriterOptions{.encode = req.video_encode, .cancel = req.cancel});
     engine::VideoAudioSource audio_src{};
     if (!audio_pcm.empty()) {
       audio_src.kind = engine::AudioSourceKind::pcm_f32;
@@ -505,6 +513,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
     const std::size_t frame_bytes =
         checked::mul(checked::mul(std::size_t(video.width), std::size_t(video.height)), std::size_t(3));
     for (int f = 0; f < video.frame_count; ++f) {
+      check_decode_cancel(req.cancel);
       writer.write_frame(video.frames.data() + static_cast<std::size_t>(f) * frame_bytes);
     }
     writer.finish();
@@ -521,6 +530,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
       .width = video.width,
       .height = video.height,
       .frames = video.frame_count,
+      .fps = static_cast<double>(fps),
       .segments = static_cast<int>(req.inputs.size()),
       .overlap_frames = stitched.video_overlaps,
       .has_audio = wrote_audio,

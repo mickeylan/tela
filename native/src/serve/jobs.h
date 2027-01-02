@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -75,23 +76,33 @@ struct PreviewFrame {
 
 struct TempFiles {
     std::vector<std::filesystem::path> paths;
+    std::uint64_t bytes = 0;
 
     TempFiles() = default;
     ~TempFiles() noexcept { clear(); }
     TempFiles(const TempFiles&) = delete;
     TempFiles& operator=(const TempFiles&) = delete;
-    TempFiles(TempFiles&& other) noexcept : paths(std::move(other.paths)) { other.paths.clear(); }
+    TempFiles(TempFiles&& other) noexcept : paths(std::move(other.paths)), bytes(other.bytes) {
+        other.paths.clear();
+        other.bytes = 0;
+    }
     TempFiles& operator=(TempFiles&& other) noexcept {
         if (this != &other) {
             clear();
             paths = std::move(other.paths);
+            bytes = other.bytes;
             other.paths.clear();
+            other.bytes = 0;
         }
         return *this;
     }
 
-    void push(std::filesystem::path path) { paths.push_back(std::move(path)); }
-    void release_without_delete() noexcept { paths.clear(); }
+    void push(std::filesystem::path path);
+    void push(std::filesystem::path path, std::uint64_t file_bytes);
+    void release_without_delete() noexcept {
+        paths.clear();
+        bytes = 0;
+    }
     void clear() noexcept;
 };
 
@@ -159,6 +170,7 @@ struct JobSpec {
     std::vector<cli::ShotEntry> shots;
     const engine::Family* family = nullptr;
     bool has_render_spec = false;
+    std::optional<engine::DecodeBuild> decode_build;
     TempFiles temp_files;
     std::vector<ArtifactPin> ref_pins;
 };
@@ -194,6 +206,7 @@ struct JobSnapshot {
     std::vector<cli::ShotEntry> shots;
     const engine::Family* family = nullptr;
     bool has_render_spec = false;
+    std::optional<engine::DecodeBuild> decode_build;
 };
 
 struct ClaimedJob {
@@ -221,8 +234,15 @@ struct JobStats {
     std::size_t active_watches = 0;
     std::uint64_t live_bytes = 0;
     std::uint64_t pinned_orphan_bytes = 0;
+    std::uint64_t temp_bytes = 0;
 
-    std::uint64_t total_work_bytes() const noexcept { return live_bytes + pinned_orphan_bytes; }
+    std::uint64_t total_work_bytes() const noexcept {
+        constexpr std::uint64_t k_max = std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t artifacts = (live_bytes > k_max - pinned_orphan_bytes)
+                                            ? k_max
+                                            : (live_bytes + pinned_orphan_bytes);
+        return (artifacts > k_max - temp_bytes) ? k_max : (artifacts + temp_bytes);
+    }
 };
 
 using WatchFn = std::function<void()>;

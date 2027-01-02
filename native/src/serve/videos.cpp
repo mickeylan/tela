@@ -60,6 +60,25 @@ struct ParsedVideoBody {
     bool standalone_up = false;
 };
 
+std::string artifact_ext_lower(const fs::path& path) {
+    return parse::ascii_lower(parse::utf8_from_path(path.extension()));
+}
+
+bool is_video_artifact_ext(std::string_view ext) noexcept {
+    return ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".avi";
+}
+
+std::string content_type_for_artifact_ext(std::string_view ext) noexcept {
+    if (ext == ".mov") return "video/quicktime";
+    if (ext == ".mkv") return "video/x-matroska";
+    if (ext == ".avi") return "video/x-msvideo";
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".safetensors") return "application/x-safetensors";
+    return "video/mp4";
+}
+
 }  // namespace
 
 void Server::on_videos_create(const HttpRequest& req, std::string_view remix_from,
@@ -94,6 +113,12 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
             }
             throw cli::BadRequest("video job must be completed before remixing", "video_id", 400,
                                   "invalid_value");
+        }
+        const std::string src_ext = artifact_ext_lower(src_pin.local_path());
+        if (!is_video_artifact_ext(src_ext)) {
+            throw cli::BadRequest(
+                "only video artifacts can be remixed (got '" + src_ext + "')", "video_id", 400,
+                "invalid_value");
         }
         job.remixed_from_video_id = std::string(remix_from);
         remix_source_path = parse::utf8_from_path(src_pin.local_path());
@@ -402,10 +427,11 @@ void Server::on_videos_content(const HttpRequest& req, std::string_view video_id
                                AsyncResponseHandle handle, std::string_view req_id,
                                Clock::SteadyPoint t0) {
     const fetch::ScopedOffline no_remote_fetch;
+    std::string req_variant;
     if (const auto variant = query_param(req.query, "variant")) {
-        const std::string low = parse::ascii_lower(*variant);
-        if (!low.empty() && low != "video") {
-            throw cli::BadRequest("unsupported variant '" + low + "'", "variant");
+        req_variant = parse::ascii_lower(*variant);
+        if (!req_variant.empty() && req_variant != "video") {
+            throw cli::BadRequest("unsupported variant '" + req_variant + "'", "variant");
         }
     }
 
@@ -439,8 +465,18 @@ void Server::on_videos_content(const HttpRequest& req, std::string_view video_id
                      req_id, t0);
         return;
     }
-    stream_pinned_file(req, std::move(handle), std::move(pin), "video/mp4",
-                       std::string(video_id) + ".mp4", req_id, RouteId::videos_content, t0);
+    std::string ext = artifact_ext_lower(pin.local_path());
+    if (ext.empty()) ext = ".mp4";
+    if (req_variant == "video" && !is_video_artifact_ext(ext)) {
+        finish_async(req, handle, RouteId::videos_content,
+                     fail(400, "variant 'video' is not available for artifact format '" + ext + "'",
+                          {}, "invalid_value", "variant"),
+                     req_id, t0);
+        return;
+    }
+    stream_pinned_file(req, std::move(handle), std::move(pin),
+                       content_type_for_artifact_ext(ext), std::string(video_id) + ext, req_id,
+                       RouteId::videos_content, t0);
 }
 
 HttpResponse Server::on_videos_preview(std::string_view video_id) {

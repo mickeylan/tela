@@ -246,6 +246,7 @@ struct DecodeBuild {
   std::filesystem::path output;
   VideoEncodeOptions video_encode;
   std::vector<std::string> options;
+  const std::atomic<bool>* cancel = nullptr;
 };
 
 struct DecodeSummary {
@@ -254,6 +255,7 @@ struct DecodeSummary {
   int width = 0;
   int height = 0;
   int frames = 0;
+  double fps = 0.0;
   int segments = 0;
   std::vector<int> overlap_frames;
   bool has_audio = false;

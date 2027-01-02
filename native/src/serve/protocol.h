@@ -58,6 +58,7 @@ std::optional<std::string_view> find_multipart_value_ci(const MultipartForm& for
 std::string materialize_or_resolve_part(const cli::MediaResolver& resolver,
                                         const MultipartPart& part, std::string_view fallback_ext);
 
+std::string format_seconds_str(double sec);
 nlohmann::json format_video_job_json(const JobSnapshot& snap);
 std::string format_video_sse_event(const JobSnapshot& snap);
 

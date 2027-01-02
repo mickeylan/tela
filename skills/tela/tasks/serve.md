@@ -19,11 +19,12 @@
 | `POST /v1/images/edits` | sync | Reference-conditioned edit or masked inpaint (multipart or JSON) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}` |
+| `POST /v1/videos/decode` | async (`202`) | Stitch & decode latent `.safetensors` segments (`segments`/`segments[]`, `output_format`, `overlap`/`overlaps`, `fps`, `crf`, `pix_fmt`, `video_codec`, `video_preset`; multipart up to 64 total parts, JSON up to family limit: 64 H3 / 256 MAGI-2) to `mp4`/`mov`/`mkv`/`avi`, `png`/`jpg`/`jpeg`/`webp`, or CPU-only `safetensors` (`webm` rejected with `400`: H.264-only encoder) |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); attaches source MP4 and sets `remixed_from_video_id` |
 | `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`, `preview_available`) |
 | `GET /v1/videos/{id}/preview` | sync | Fetch latest live preview `image/png` while `in_progress` (`404` before first frame or after finish) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
-| `GET /v1/videos/{id}/content` | sync | Download completed `video/mp4` |
+| `GET /v1/videos/{id}/content` | sync | Download completed artifact (`video/*`, `image/*`, or `application/x-safetensors`; `?variant=video` only on video outputs) |
 | `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary `.mp4` |
 | `POST /render` *(deprecated)* | sync | Legacy shim disabled by default (`404`); requires `--allow-legacy-render` to enable |
 
@@ -119,7 +120,15 @@ VID=$(curl -fsS -X POST http://127.0.0.1:8765/v1/videos \
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID"
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID/content" -o /abs/out.mp4
 curl -fsS -X DELETE "http://127.0.0.1:8765/v1/videos/$VID"
+
+# Stitch/decode latent segments into MP4 (or output_format=safetensors for CPU-only stitch)
+DEC=$(curl -fsS -X POST http://127.0.0.1:8765/v1/videos/decode \
+  -F "segments=@/abs/seg1.safetensors" -F "segments=@/abs/seg2.safetensors" \
+  -F "output_format=mp4" | jq -r .id)
+curl -fsS "http://127.0.0.1:8765/v1/videos/$DEC/content" -o /abs/stitched.mp4
 ```
+
+On `POST /v1/videos/decode`, hardware/path/quant/VAE options are configured on `tela serve` startup only. Use only the canonical fields (`segments`/`segments[]`, `output_format`, `overlap`, `overlaps`, `fps`, `crf`, `pix_fmt`, `video_codec`, `video_preset`; JSON segment objects allow only `data` and `overlap`). Legacy aliases (`latents`, `latent`, `segment`, `format`, `options`) are rejected with `400 unknown_parameter`, and GPU decode parks any resident model before running. Completed non-video artifacts (`.safetensors`, `.png`, etc.) cannot be remixed via `/remix`.
 
 ### 5. Reclaim VRAM (`/free`) & ComfyUI thin nodes (`comfyui/`)
 

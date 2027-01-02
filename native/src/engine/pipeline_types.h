@@ -36,6 +36,7 @@ struct Options;
 struct ClipScale;
 struct FrameSource;
 struct FrameSink;
+struct DecodeLatentInput;
 struct DecodeBuild;
 struct DecodeSummary;
 struct RefModBuild;
@@ -215,6 +216,25 @@ class ScopedProgressBand {
   ProgressBand prev_{};
 };
 
+struct DecodeSpec {
+  bool supported = false;
+  std::size_t max_segments = 0;
+  double default_fps = 0.0;
+  std::array<double, 4> allowed_fps{};
+  std::size_t allowed_fps_count = 0;
+  const char* legacy_format = nullptr;
+  const char* quant_part = nullptr;
+
+  constexpr std::span<const double> fps_choices() const noexcept {
+    return {allowed_fps.data(), allowed_fps_count};
+  }
+};
+
+struct DecodeProbe {
+  const Family* family = nullptr;
+  std::string family_name;
+};
+
 struct Family {
   const char* name = "";
   std::optional<ModelSpec> (*probe)(const Safetensors& ckpt) = nullptr;
@@ -227,6 +247,7 @@ struct Family {
                    tela_progress_fn fn, void* ctx) = nullptr;
   std::filesystem::path (*resolve_alias)(std::string_view alias, std::span<const parse::ModelRoot> roots) = nullptr;
   DecodeSummary (*decode_latents)(const DecodeBuild& req) = nullptr;
+  DecodeSpec decode_spec{};
   RefModSummary (*build_refmod)(const RefModBuild& req) = nullptr;
   ClipScale (*guide_decode_scale)(const Options& opts, double ref_mp, int out_w, int out_h) = nullptr;
   bool (*gazer_available)() = nullptr;
@@ -235,6 +256,10 @@ struct Family {
 std::span<const Family> families();
 const Family* probe_family_path(const std::filesystem::path& path);
 std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
+DecodeProbe probe_decode_segments(std::span<const DecodeLatentInput> inputs,
+                                  std::span<const Family> available_families = families(),
+                                  bool check_exists = true,
+                                  bool include_path_in_error = false);
 std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,
                                             std::span<const parse::ModelRoot> roots, bool emit_log = true);
 bool codec_gazer_available();

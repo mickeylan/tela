@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -22,6 +23,21 @@ void remove_file_quiet(const fs::path& path) noexcept {
     if (path.empty()) return;
     std::error_code ec;
     fs::remove(path, ec);
+}
+
+constexpr std::uint64_t sat_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
+    constexpr std::uint64_t k_max = std::numeric_limits<std::uint64_t>::max();
+    return (a > k_max - b) ? k_max : (a + b);
+}
+
+constexpr std::uint64_t sat_sub_u64(std::uint64_t a, std::uint64_t b) noexcept {
+    return (a >= b) ? (a - b) : 0;
+}
+
+std::uint64_t work_cap_bytes_for_mb(std::size_t max_work_mb) noexcept {
+    constexpr std::uint64_t k_max = std::numeric_limits<std::uint64_t>::max();
+    if (static_cast<std::uint64_t>(max_work_mb) > (k_max >> 20)) return k_max;
+    return static_cast<std::uint64_t>(max_work_mb) << 20;
 }
 
 void schedule_unlink(TaskPool* io_pool, fs::path path) noexcept {
@@ -72,6 +88,7 @@ struct JobRecord {
     std::vector<cli::ShotEntry> shots;
     const engine::Family* family = nullptr;
     bool has_render_spec = false;
+    std::optional<engine::DecodeBuild> decode_build;
     TempFiles temp_files;
     std::vector<ArtifactPin> ref_pins;
 };
@@ -120,6 +137,7 @@ struct JobStoreCore {
     std::uint64_t next_watch_id = 0;
     std::uint64_t live_bytes = 0;
     std::uint64_t pinned_orphan_bytes = 0;
+    std::uint64_t temp_bytes = 0;
 
     std::unordered_map<std::string, JobRecord> jobs;
     std::deque<std::string> order;
@@ -171,6 +189,7 @@ struct JobStoreCore {
         snap.shots = rec.shots;
         snap.family = rec.family;
         snap.has_render_spec = rec.has_render_spec;
+        snap.decode_build = rec.decode_build;
         return snap;
     }
 
@@ -203,8 +222,13 @@ struct JobStoreCore {
     }
 
     void detach_record_resources_locked(JobRecord& rec, DeferredWork& deferred) {
+        if (rec.temp_files.bytes > 0) {
+            temp_bytes = sat_sub_u64(temp_bytes, rec.temp_files.bytes);
+        }
         if (!rec.temp_files.paths.empty()) {
             deferred.temp_files.push_back(std::move(rec.temp_files));
+        } else {
+            rec.temp_files.bytes = 0;
         }
         if (!rec.ref_pins.empty()) {
             deferred.ref_pins.push_back(std::move(rec.ref_pins));
@@ -270,12 +294,14 @@ struct JobStoreCore {
     }
 
     void enforce_work_cap_locked(std::string_view skip_id, DeferredWork& deferred,
-                                 bool strict_below = false) {
+                                 bool strict_below = false, std::uint64_t extra_bytes = 0) {
         if (config.max_work_mb == 0) return;
-        const std::uint64_t cap_bytes = static_cast<std::uint64_t>(config.max_work_mb) << 20;
+        const std::uint64_t cap_bytes = work_cap_bytes_for_mb(config.max_work_mb);
         const auto over_cap = [&] {
-            const std::uint64_t used = live_bytes + pinned_orphan_bytes;
-            return strict_below ? (used >= cap_bytes) : (used > cap_bytes);
+            const std::uint64_t used =
+                sat_add_u64(sat_add_u64(live_bytes, pinned_orphan_bytes), temp_bytes);
+            const std::uint64_t projected = sat_add_u64(used, extra_bytes);
+            return strict_below ? (projected >= cap_bytes) : (projected > cap_bytes);
         };
         while (over_cap() && (evict_one_terminal_locked(skip_id, deferred) ||
                               evict_one_image_locked(skip_id, deferred))) {
@@ -290,9 +316,21 @@ struct JobStoreCore {
     }
 };
 
+void TempFiles::push(std::filesystem::path path) {
+    std::error_code ec;
+    const std::uint64_t file_size = fs::file_size(path, ec);
+    push(std::move(path), ec ? 0ULL : file_size);
+}
+
+void TempFiles::push(std::filesystem::path path, std::uint64_t file_bytes) {
+    bytes = sat_add_u64(bytes, file_bytes);
+    paths.push_back(std::move(path));
+}
+
 void TempFiles::clear() noexcept {
     for (const fs::path& p : paths) remove_file_quiet(p);
     paths.clear();
+    bytes = 0;
 }
 
 ArtifactPin::ArtifactPin(std::shared_ptr<JobStoreCore> core_in,
@@ -401,10 +439,12 @@ std::optional<JobSnapshot> JobStore::enqueue(JobSpec spec) {
             if (!core_->evict_one_terminal_locked({}, deferred)) can_admit = false;
         }
         if (can_admit && core_->config.max_work_mb > 0) {
-            const std::uint64_t cap_bytes =
-                static_cast<std::uint64_t>(core_->config.max_work_mb) << 20;
-            core_->enforce_work_cap_locked({}, deferred, true);
-            if (core_->live_bytes + core_->pinned_orphan_bytes >= cap_bytes) can_admit = false;
+            const std::uint64_t cap_bytes = work_cap_bytes_for_mb(core_->config.max_work_mb);
+            const std::uint64_t incoming_temp_bytes = spec.temp_files.bytes;
+            core_->enforce_work_cap_locked({}, deferred, true, incoming_temp_bytes);
+            const std::uint64_t used = sat_add_u64(
+                sat_add_u64(core_->live_bytes, core_->pinned_orphan_bytes), core_->temp_bytes);
+            if (sat_add_u64(used, incoming_temp_bytes) >= cap_bytes) can_admit = false;
         }
         if (can_admit) {
             std::string id;
@@ -439,11 +479,14 @@ std::optional<JobSnapshot> JobStore::enqueue(JobSpec spec) {
                 rec.shots = std::move(spec.shots);
                 rec.family = spec.family;
                 rec.has_render_spec = spec.has_render_spec;
+                rec.decode_build = std::move(spec.decode_build);
                 rec.temp_files = std::move(spec.temp_files);
                 rec.ref_pins = std::move(spec.ref_pins);
+                const std::uint64_t added_temp_bytes = rec.temp_files.bytes;
 
                 out = core_->make_snapshot_locked(rec, core_->clock->steady_now());
                 core_->jobs.emplace(id, std::move(rec));
+                core_->temp_bytes = sat_add_u64(core_->temp_bytes, added_temp_bytes);
                 core_->order.push_back(id);
                 core_->queue.push_back(std::move(id));
                 notify_claim = true;
@@ -1006,6 +1049,7 @@ JobStats JobStore::stats() const noexcept {
     s.active_watches = core_->watches.size();
     s.live_bytes = core_->live_bytes;
     s.pinned_orphan_bytes = core_->pinned_orphan_bytes;
+    s.temp_bytes = core_->temp_bytes;
     return s;
 }
 

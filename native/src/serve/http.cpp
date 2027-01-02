@@ -440,6 +440,9 @@ void Server::on_async(HttpRequest req, AsyncResponseHandle handle) {
             case RouteId::videos_create:
                 on_videos_create(req, {}, handle, req_id, route.id, t0);
                 return;
+            case RouteId::videos_decode:
+                on_videos_decode(req, handle, req_id, t0);
+                return;
             case RouteId::videos_remix:
                 on_videos_create(req, route.param, handle, req_id, route.id, t0);
                 return;

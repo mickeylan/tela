@@ -283,12 +283,18 @@ std::string MediaResolver::resolve_prompt(std::string_view param, std::string_vi
 }
 
 std::string MediaResolver::materialize_upload(std::string_view param, std::string_view bytes, std::string_view filename,
-                                              std::string_view content_type, std::string_view fallback_ext) const {
+                                              std::string_view content_type, std::string_view fallback_ext,
+                                              bool force_ext) const {
   if (bytes.empty()) throw BadRequest("'" + std::string(param) + "' upload is empty", std::string(param));
   if (work_dir.empty() || !temps) throw std::runtime_error("media upload work_dir is not configured");
-  const engine::OptionDef* def = find_known_option(normalize_key(param));
-  const bool allow_latent = def && def->allow_latent_upload;
-  const std::string ext = pick_upload_ext(filename, content_type, fallback_ext, allow_latent);
+  std::string ext;
+  if (force_ext) {
+    ext = std::string(fallback_ext);
+  } else {
+    const engine::OptionDef* def = find_known_option(normalize_key(param));
+    const bool allow_latent = def && def->allow_latent_upload;
+    ext = pick_upload_ext(filename, content_type, fallback_ext, allow_latent);
+  }
   const std::uint64_t n = seq ? (seq->fetch_add(1, std::memory_order_relaxed) + 1) : random_seed();
   const fs::path dst =
       work_dir / parse::path_from_utf8("in_" + std::to_string(n) + "_" + std::to_string(random_seed()) + ext);
@@ -320,6 +326,50 @@ std::uint64_t random_seed() {
 std::int64_t unix_now() noexcept {
   return static_cast<std::int64_t>(
       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+int parse_decode_overlap_value(std::string_view key, std::string_view value) {
+  const std::string low = parse::ascii_lower(parse::trim(value));
+  if (low == "auto") return -1;
+  int frames = 0;
+  if (!read_integer(low, frames) || frames <= 0) {
+    throw BadRequest(std::string(key) + " must be 'auto' or a positive integer, got '" + std::string(value) + "'",
+                     std::string(key));
+  }
+  return frames;
+}
+
+engine::DecodeLatentInput parse_decode_input(std::string_view raw, std::size_t index, bool& has_explicit_overlap) {
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(raw);
+  if (tokens.empty() || tokens[0].empty()) {
+    throw BadRequest("decode: empty latent input path", "segments");
+  }
+  engine::DecodeLatentInput input;
+  input.path = parse::path_from_utf8(tokens[0]);
+  has_explicit_overlap = false;
+  for (std::size_t token_index = 1; token_index < tokens.size(); ++token_index) {
+    const std::string_view token = tokens[token_index];
+    if (token.empty()) {
+      throw BadRequest("decode: empty modifier after ':' in '" + std::string(raw) + "'", "segments");
+    }
+    const std::string lower_token = parse::ascii_lower(token);
+    if (lower_token.starts_with("overlap=")) {
+      if (index == 0) {
+        throw BadRequest("decode: :overlap= is not allowed on the first input segment ('" + std::string(raw) + "')",
+                         "overlap");
+      }
+      if (has_explicit_overlap) {
+        throw BadRequest("decode: duplicate :overlap= modifier in '" + std::string(raw) + "'", "overlap");
+      }
+      has_explicit_overlap = true;
+      input.overlap_frames = parse_decode_overlap_value(":overlap", token.substr(8));
+    } else {
+      throw BadRequest("decode: unknown input modifier ':" + std::string(token) + "' in '" + std::string(raw) +
+                           "' (expected :overlap=<N|auto>)",
+                       "segments");
+    }
+  }
+  return input;
 }
 
 bool is_audio_mode_word(std::string_view value) {
@@ -1290,11 +1340,9 @@ void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* f
   }
 }
 
-void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family,
-                                const engine::ModelSpec* spec) {
-  std::vector<std::string_view> views(opts.begin(), opts.end());
+void preflight_validate_parsed(const engine::Options& parsed, const engine::Family* family,
+                               const engine::ModelSpec* spec) {
   try {
-    const engine::Options parsed = engine::parse(views);
     const engine::Family* target = family;
     std::optional<engine::ModelSpec> probed_spec;
     if (!target && !parsed.checkpoint.empty()) {
@@ -1324,6 +1372,16 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       }
     }
     if (ran_any && first_err) std::rethrow_exception(first_err);
+  } catch (const engine::ValidationError& e) {
+    throw BadRequest(e.what(), e.param.empty() ? std::nullopt : std::optional<std::string>(e.param), 400, "invalid_value");
+  }
+}
+
+void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family,
+                                const engine::ModelSpec* spec) {
+  std::vector<std::string_view> views(opts.begin(), opts.end());
+  try {
+    preflight_validate_parsed(engine::parse(views), family, spec);
   } catch (const engine::ValidationError& e) {
     throw BadRequest(e.what(), e.param.empty() ? std::nullopt : std::optional<std::string>(e.param), 400, "invalid_value");
   }
